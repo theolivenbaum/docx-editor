@@ -1,53 +1,67 @@
 using System;
 using System.Collections.Generic;
-using H5;
+using Transpose;
 using Tesserae;
 using Tesserae.DocxEditor;
-using static H5.Core.dom;
+using static Transpose.Core.dom;
 using static Tesserae.UI;
 
 namespace Tesserae.DocxEditor.Sample
 {
     /// <summary>
-    /// Demo of the <see cref="DocxEditor"/> Tesserae.DocxEditor component: a live WYSIWYG DOCX
-    /// editor (no JS UI framework) with a Tesserae-built toolbar, plus file open/save/download and
-    /// a small showcase of the headless <see cref="DocxDocument"/> API. Mirrors the spirit of the
-    /// browser samples to keep feature coverage between the library and the C# wrapper in sync.
+    /// Demo of Tesserae.DocxEditor's three faces:
+    ///   • <see cref="DocxEditor"/> — the editable, page-exact WYSIWYG surface. All of its chrome
+    ///     is Tesserae: toolbar, right-click menu, prompts and the selected-image bar.
+    ///   • <see cref="DocxViewer"/> — the read-only surface. The editing layer is never built, so
+    ///     the document is inert; the toolbar is just zoom and page navigation.
+    ///   • <see cref="DocxDocument"/> — the headless, no-DOM document API.
+    ///
+    /// Switching to the Viewer tab hands it the editor's current bytes, so you can see the same
+    /// document rendered by the read-only path.
     /// </summary>
     internal static class App
     {
         private static TextBlock _status;
         private static DocxEditor _editor;
-        private static bool _readOnly;
+        private static DocxViewer _viewer;
 
         private static void Main()
         {
             document.body.style.overflow = "hidden";
 
-            _status = TextBlock("Ready — type in the document, use the toolbar, then Download .docx.").Secondary();
+            _status = TextBlock("Right-click the document for the Tesserae menu, or start typing.").Secondary();
 
             _editor = DOCX.Editor()
-                .WithText("Welcome to the Tesserae DOCX editor.\n\nThis is a real WYSIWYG editor built in pure JavaScript (no React/Vue) and driven from C#. Select some text and try Bold, headings, alignment, lists and tables in the toolbar above — then open or download a .docx file.")
-                .OnChange(() => _status.Text = $"Editing — {_editor.GetWordCount()} words");
+                .WithText("Welcome to the Tesserae DOCX editor. This is a page-exact WYSIWYG editor built in pure JavaScript (no React/Vue) and driven from C#. Every toolbar, menu and dialog you see is a Tesserae component — only the page rendering comes from the engine. Select some text and try Bold, or right-click for the context menu.")
+                .OnReady(() => _status.Text = "Ready.")
+                .OnChange(() => _status.Text = $"{_editor.GetWordCount()} words · {_editor.GetPageCount()} pages");
 
-            var appbar = HStack().AlignItems(ItemAlign.Center).WS().Wrap().Children(
+            _viewer = DOCX.Viewer();
+
+            var pivot = Pivot()
+                .Pivot("edit", PivotTitle("Edit", UIcons.Pencil), () => _editor, cached: true)
+                .Pivot("view", PivotTitle("View", UIcons.Eye), () => _viewer, cached: true);
+
+            // Hand the editor's current bytes to the read-only viewer when View is opened.
+            pivot.OnNavigate((_, __) =>
+            {
+                if (pivot.SelectedTab != "view") return;
+                _editor.Save(buffer => _viewer.Load(buffer, () =>
+                    _status.Text = $"Read-only view — {_viewer.GetPageCount()} pages"));
+            });
+
+            var appbar = HStack().AlignItemsCenter().WS().Wrap().Gap(4.px()).Children(
                 TextBlock("Tesserae.DocxEditor").Bold(),
                 Button("New").SetTitle("Start a new empty document").OnClick(() =>
                 {
-                    _editor.NewDocument("New document.");
+                    _editor.NewDocument();
                     _status.Text = "Started a new document.";
                 }),
-                Button("Open .docx…").SetTitle("Open a .docx file from disk").OnClick(OpenFile),
-                Button("Download .docx").SetTitle("Save the current document to disk").OnClick(() =>
+                Button("Open .docx…").SetIcon(UIcons.FolderOpen).SetTitle("Open a .docx file from disk").OnClick(OpenFile),
+                Button("Download .docx").SetIcon(UIcons.Download).SetTitle("Save the current document to disk").OnClick(() =>
                 {
                     _editor.Download("document.docx");
                     _status.Text = "Downloaded document.docx";
-                }),
-                Button("Toggle read-only").OnClick(() =>
-                {
-                    _readOnly = !_readOnly;
-                    _editor.ReadOnly(_readOnly);
-                    _status.Text = _readOnly ? "Read-only mode." : "Editing mode.";
                 }),
                 Button("Headless demo").SetTitle("Build, inspect and download a document with no UI").OnClick(HeadlessDemo),
                 _status
@@ -55,7 +69,7 @@ namespace Tesserae.DocxEditor.Sample
 
             var layout = Stack().S().Children(
                 appbar,
-                _editor.Grow()
+                pivot.Grow()
             );
 
             document.body.appendChild(layout.Render());
@@ -66,7 +80,7 @@ namespace Tesserae.DocxEditor.Sample
         {
             Action<object> onBuf = buffer =>
             {
-                _editor.Load(buffer, () => _status.Text = $"Loaded .docx — {_editor.GetWordCount()} words");
+                _editor.Load(buffer, () => _status.Text = $"Loaded .docx — {_editor.GetWordCount()} words · {_editor.GetPageCount()} pages");
             };
 
             // Use a transient <input type=file> + File.arrayBuffer() to obtain an ArrayBuffer,
@@ -89,12 +103,16 @@ namespace Tesserae.DocxEditor.Sample
         {
             var doc = DOCX.NewDocument("Invoice for {customer}, dated {date}. Total: {amount}.");
             var variables = doc.GetVariables();
-            var words = doc.GetWordCount();
 
-            doc.InsertText(0, 0, "DRAFT — ").ApplyStyle(0, "Heading1");
+            doc.SetVariable("customer", "Curiosity GmbH")
+               .SetVariable("date", "2026-07-27")
+               .SetVariable("amount", "1,234.00 EUR");
 
-            _status.Text = $"Headless: {words} words, {variables.Length} variables [{string.Join(", ", variables)}] — downloading headless-demo.docx";
-            doc.Download("headless-demo.docx");
+            doc.ApplyVariablesAsync().ContinueWith(_ =>
+            {
+                _status.Text = $"Headless: {variables.Length} variables [{string.Join(", ", variables)}] → \"{doc.GetText()}\" — downloading headless-demo.docx";
+                doc.Download("headless-demo.docx");
+            });
         }
     }
 }

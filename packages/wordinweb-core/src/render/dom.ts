@@ -1,0 +1,2518 @@
+import { DocxDocument } from "../docx.js";
+import { checkboxStateElement } from "../checkbox.js";
+import { GripItem, ImageItem, LaidOutPage, LayoutResult, PageItem, TextItem , DrawingHitItem, WordArtItem, WarpTextItem, ChartItem } from "../layout/types.js";
+import { cssFont, cambriaMathDescentShare } from "../layout/measure.js";
+import { Border } from "../model.js";
+import { XmlElement } from "../xml.js";
+import { convertEmfToDataUrl } from "emf-converter";
+import { decodeTiff } from "./tiff.js";
+import { renderWmf } from "./wmf.js";
+import { extractOlePackage } from "../parse/ole.js";
+
+export interface RenderOptions {
+  /** Zoom factor (1 = 100%). */
+  zoom?: number;
+  /** Gap between pages, px. */
+  pageGap?: number;
+  /** Page drop shadow / chrome. */
+  pageShadow?: boolean;
+  /** Materialize interactive affordances (table resize grips). */
+  interactive?: boolean;
+  /** Keep only nearby page contents mounted. Page shells always remain so
+   * scroll geometry is unchanged. Intended for long interactive documents. */
+  virtualize?: boolean;
+  /** Called after the mounted page window changes so editor chrome can be
+   * restored on newly-mounted pages. */
+  onViewportChange?: () => void;
+  /** Show review comments (highlight + margin balloons). Default true. */
+  comments?: boolean;
+  /** Called when the user deletes a comment from its balloon. The balloon
+   * shows a delete button only when this is provided. */
+  onDeleteComment?: (id: string) => void;
+  /** Called when the user submits a reply from a balloon's reply box. The
+   * reply box only renders when this is provided. */
+  onReplyComment?: (id: string, text: string) => void;
+}
+
+export interface TextBinding {
+  el: HTMLElement;
+  item: TextItem;
+}
+
+export interface GripBinding {
+  el: HTMLElement;
+  item: GripItem;
+}
+
+export interface ImageBinding {
+  el: HTMLElement;
+  item: ImageItem;
+}
+
+export interface DrawingBinding {
+  el: HTMLElement;
+  item: DrawingHitItem;
+}
+
+export interface WordArtBinding {
+  el: HTMLElement;
+  item: WordArtItem;
+}
+
+export interface RenderHandle {
+  /** Root element containing all pages. */
+  root: HTMLElement;
+  /** Rendered text elements in paint order, for selection mapping. */
+  bindings: TextBinding[];
+  /** Mounted text bindings indexed by their retained source w:t element. */
+  bindingsByText: Map<XmlElement, TextBinding[]>;
+  /** Table resize grips (only when options.interactive). */
+  grips: GripBinding[];
+  /** Rendered images, for interactive select/resize/move. */
+  images: ImageBinding[];
+  /** Transparent hit targets over vector drawings/icons (select/move). */
+  drawings: DrawingBinding[];
+  /** WordArt / text watermarks, for interactive select/edit. */
+  wordarts: WordArtBinding[];
+  /** Revoke object URLs etc. */
+  destroy: () => void;
+  /** Temporarily mount every page, returning a function that restores the
+   * viewport window. Used by the synchronous print-clone path. */
+  materializeAll?: () => () => void;
+  /** Recompute the mounted page window after an external scroll/resize. */
+  updateViewport?: () => void;
+  /** Per-page render records, retained so the next render can reuse the DOM of
+   * pages whose layout is unchanged (see renderToDom's `prev` parameter). */
+  _pages?: PageRender[];
+  /** Whether this render drew the comments overlay. Comment highlights live
+   * INSIDE page surfaces, so the next render must sweep them out of any page
+   * DOM it adopts before re-running the overlay. */
+  _hadComments?: boolean;
+  /** Zoom this render painted at — adoption is only valid at the same zoom. */
+  _zoom?: number;
+  /** Whether this handle keeps only a viewport-sized page window mounted. */
+  _virtualized?: boolean;
+  /** Parsed-model generation whose source bindings this handle owns. */
+  _modelVersion?: number;
+  /** Remove viewport listeners before this handle is replaced. */
+  _stopVirtualizer?: () => void;
+}
+
+/** One page's DOM element plus the editor bindings it owns and the object URLs
+ * it created. Retained on the handle so an incremental re-render can adopt an
+ * unchanged page wholesale instead of tearing it down and rebuilding it. */
+export interface PageRender {
+  el: HTMLElement;
+  page: LaidOutPage;
+  bindings: TextBinding[];
+  grips: GripBinding[];
+  images: ImageBinding[];
+  drawings: DrawingBinding[];
+  wordarts: WordArtBinding[];
+  urls: string[];
+  mounted: boolean;
+}
+
+/** True for a parsed XML element (stable across doc.refresh — reference
+ * comparison is both correct and cheap for these). */
+function isXmlish(v: unknown): boolean {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    "attrs" in (v as object) &&
+    "children" in (v as object) &&
+    "name" in (v as object)
+  );
+}
+
+/** Structural equality of two page items, ignoring the editor-only `src`
+ * back-reference (which points at freshly-created model objects every layout).
+ * XML-element fields (e.g. a text item's `mathSrc`) are compared by identity:
+ * the underlying element tree is mutated in place, so an unchanged item keeps
+ * the same element object across layouts. Complete by construction for
+ * false-positive safety: any rendering-relevant field difference fails here. */
+function itemEq(a: unknown, b: unknown, depth: number): boolean {
+  if (a === b) return true;
+  if (depth > 16) return false; // guard; treat as different (forces rebuild)
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (isXmlish(a) || isXmlish(b)) return a === b;
+  const aArr = Array.isArray(a);
+  const bArr = Array.isArray(b);
+  if (aArr || bArr) {
+    if (!aArr || !bArr || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!itemEq(a[i], b[i], depth + 1)) return false;
+    return true;
+  }
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  for (const k in ao) {
+    if (k === "src") continue;
+    if (!(k in bo)) return false;
+    if (!itemEq(ao[k], bo[k], depth + 1)) return false;
+  }
+  for (const k in bo) {
+    if (k === "src") continue;
+    if (!(k in ao)) return false;
+  }
+  return true;
+}
+
+/** Two laid-out pages produce identical DOM: same geometry, same page-level
+ * chrome fields (which land in dataset), and the same item list. */
+function pageEq(a: LaidOutPage, b: LaidOutPage): boolean {
+  // Incremental layout reuses the SAME page object for unchanged pages, so an
+  // identity hit means unchanged without walking thousands of items.
+  if (a === b) return true;
+  if (
+    a.width !== b.width ||
+    a.height !== b.height ||
+    a.number !== b.number ||
+    a.index !== b.index ||
+    a.bodyTop !== b.bodyTop ||
+    a.bodyBottom !== b.bodyBottom ||
+    a.hfStart !== b.hfStart ||
+    JSON.stringify(a.columnBands) !== JSON.stringify(b.columnBands) ||
+    a.items.length !== b.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.items.length; i++) {
+    if (!itemEq(a.items[i], b.items[i], 0)) return false;
+  }
+  return true;
+}
+
+/** Doc-scoped media caches: an edited page's DOM is rebuilt every keystroke
+ * (incremental render), and minting a fresh object URL per render forced a
+ * full image re-decode — visible flicker while typing. Keyed by media part
+ * (+ display variant), so the <img> src string is IDENTICAL across renders
+ * and the browser paints from cache. Object URLs live for the document's
+ * lifetime; when a different document renders, the previous doc's URLs are
+ * revoked wholesale. */
+const mediaUrlCache = new WeakMap<DocxDocument, Map<string, string>>();
+const derivedSrcCache = new WeakMap<DocxDocument, Map<string, string>>();
+let lastCachedDoc: DocxDocument | null = null;
+let lastCachedUrls: Map<string, string> | null = null;
+
+function docMediaUrl(doc: DocxDocument, key: string, make: () => string): string {
+  let m = mediaUrlCache.get(doc);
+  if (!m) {
+    if (lastCachedDoc && lastCachedDoc !== doc && lastCachedUrls) {
+      for (const u of lastCachedUrls.values()) URL.revokeObjectURL(u);
+      lastCachedUrls.clear();
+    }
+    m = new Map();
+    mediaUrlCache.set(doc, m);
+    lastCachedDoc = doc;
+    lastCachedUrls = m;
+  }
+  let u = m.get(key);
+  if (u === undefined) {
+    u = make();
+    m.set(key, u);
+  }
+  return u;
+}
+
+function docDerivedSrc(doc: DocxDocument, key: string): string | undefined {
+  return derivedSrcCache.get(doc)?.get(key);
+}
+function setDocDerivedSrc(doc: DocxDocument, key: string, src: string): void {
+  let m = derivedSrcCache.get(doc);
+  if (!m) {
+    m = new Map();
+    derivedSrcCache.set(doc, m);
+  }
+  m.set(key, src);
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  svg: "image/svg+xml",
+  webp: "image/webp",
+  emf: "image/emf",
+  wmf: "image/wmf",
+};
+
+/**
+ * Drop color-management metadata (ICC profile / gamma) from a JPEG or PNG so
+ * the browser displays the literal pixel samples. Word's PDF export embeds
+ * these images as raw DeviceRGB streams (no ICC transform applied): the
+ * reference render shows the untransformed values, but Chrome color-manages a
+ * profiled image visibly lighter/darker. Unknown/other formats pass through.
+ */
+function stripColorProfile(bytes: Uint8Array, ext: string): Uint8Array {
+  try {
+    if (ext === "jpg" || ext === "jpeg") return stripJpegIcc(bytes);
+    if (ext === "png") return stripPngColorChunks(bytes);
+  } catch {
+    // Malformed container: show the original bytes untouched.
+  }
+  return bytes;
+}
+
+/** Remove APP2 ICC_PROFILE segments from a JPEG stream. */
+function stripJpegIcc(bytes: Uint8Array): Uint8Array {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return bytes;
+  const keep: Array<[number, number]> = [[0, 2]]; // SOI
+  let i = 2;
+  let stripped = false;
+  while (i + 4 <= bytes.length && bytes[i] === 0xff) {
+    const marker = bytes[i + 1];
+    if (marker === 0xda) {
+      // SOS: entropy-coded data follows to EOF - keep the rest verbatim.
+      keep.push([i, bytes.length]);
+      i = bytes.length;
+      break;
+    }
+    const len = (bytes[i + 2] << 8) | bytes[i + 3];
+    const segEnd = i + 2 + len;
+    if (segEnd > bytes.length) return bytes;
+    const isIcc =
+      marker === 0xe2 &&
+      len >= 14 &&
+      String.fromCharCode(...bytes.subarray(i + 4, i + 15)) === "ICC_PROFILE";
+    if (isIcc) stripped = true;
+    else keep.push([i, segEnd]);
+    i = segEnd;
+  }
+  if (!stripped) return bytes;
+  if (i < bytes.length) keep.push([i, bytes.length]);
+  const total = keep.reduce((a, [s, e]) => a + (e - s), 0);
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const [s, e] of keep) {
+    out.set(bytes.subarray(s, e), o);
+    o += e - s;
+  }
+  return out;
+}
+
+/** Remove iCCP/gAMA/cHRM/sRGB chunks from a PNG stream. */
+function stripPngColorChunks(bytes: Uint8Array): Uint8Array {
+  const SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.length < 8 || !SIG.every((b, k) => bytes[k] === b)) return bytes;
+  const drop = new Set(["iCCP", "gAMA", "cHRM", "sRGB"]);
+  const keep: Array<[number, number]> = [[0, 8]];
+  let i = 8;
+  let stripped = false;
+  while (i + 12 <= bytes.length) {
+    const len = (bytes[i] << 24) | (bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3];
+    const type = String.fromCharCode(bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]);
+    const end = i + 12 + len;
+    if (len < 0 || end > bytes.length) return bytes;
+    if (drop.has(type)) stripped = true;
+    else keep.push([i, end]);
+    if (type === "IEND") break;
+    i = end;
+  }
+  if (!stripped) return bytes;
+  const total = keep.reduce((a, [s, e]) => a + (e - s), 0);
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const [s, e] of keep) {
+    out.set(bytes.subarray(s, e), o);
+    o += e - s;
+  }
+  return out;
+}
+
+/**
+ * Render a layout result to absolutely-positioned DOM. Every PageItem maps
+ * 1:1 to an element; no browser reflow participates in positioning, so what
+ * the layout engine computed is exactly what you see.
+ */
+/** Build one page's DOM element and its owned bindings/urls as a record. */
+function renderPageRecord(
+  doc: DocxDocument,
+  page: LaidOutPage,
+  zoom: number,
+  options: RenderOptions,
+): PageRender {
+  const urls: string[] = [];
+  const bindings: TextBinding[] = [];
+  const grips: GripBinding[] = [];
+  const images: ImageBinding[] = [];
+  const drawings: DrawingBinding[] = [];
+  const wordarts: WordArtBinding[] = [];
+  const el = renderPage(doc, page, zoom, urls, options, bindings, grips, images, drawings, wordarts);
+  return { el, page, bindings, grips, images, drawings, wordarts, urls, mounted: true };
+}
+
+function renderPageShell(page: LaidOutPage, zoom: number, options: RenderOptions): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "dxw-page";
+  el.dataset.page = String(page.number);
+  el.style.position = "relative";
+  el.style.width = `${page.width * zoom}px`;
+  el.style.height = `${page.height * zoom}px`;
+  el.style.background = "var(--dxw-page-bg, #ffffff)";
+  el.style.overflow = "hidden";
+  el.style.flexShrink = "0";
+  if (options.pageShadow !== false) {
+    el.style.boxShadow = "var(--dxw-page-shadow, 0 1px 3px rgba(0,0,0,.28), 0 4px 14px rgba(0,0,0,.12))";
+  }
+  el.dataset.bodyTop = String(page.bodyTop);
+  el.dataset.bodyBottom = String(page.bodyBottom);
+  el.dataset.columnBands = JSON.stringify(page.columnBands);
+  return el;
+}
+
+function renderEmptyPageRecord(page: LaidOutPage, zoom: number, options: RenderOptions): PageRender {
+  return {
+    el: renderPageShell(page, zoom, options),
+    page,
+    bindings: [],
+    grips: [],
+    images: [],
+    drawings: [],
+    wordarts: [],
+    urls: [],
+    mounted: false,
+  };
+}
+
+function mountPageRecord(doc: DocxDocument, record: PageRender, zoom: number, options: RenderOptions): void {
+  if (record.mounted) return;
+  const rendered = renderPageRecord(doc, record.page, zoom, options);
+  const surface = rendered.el.firstElementChild;
+  if (surface) record.el.appendChild(surface);
+  record.bindings = rendered.bindings;
+  record.grips = rendered.grips;
+  record.images = rendered.images;
+  record.drawings = rendered.drawings;
+  record.wordarts = rendered.wordarts;
+  record.urls = rendered.urls;
+  record.mounted = true;
+}
+
+function unmountPageRecord(record: PageRender): void {
+  if (!record.mounted) return;
+  for (const url of record.urls) URL.revokeObjectURL(url);
+  record.el.replaceChildren();
+  record.bindings = [];
+  record.grips = [];
+  record.images = [];
+  record.drawings = [];
+  record.wordarts = [];
+  record.urls = [];
+  record.mounted = false;
+}
+
+export function renderToDom(
+  doc: DocxDocument,
+  layout: LayoutResult,
+  container: HTMLElement,
+  options: RenderOptions = {},
+  prev?: RenderHandle,
+): RenderHandle {
+  const zoom = options.zoom ?? 1;
+  const gap = options.pageGap ?? 24;
+  const virtualized = options.virtualize === true && layout.pages.length > 20;
+
+  ensureStylesheet();
+  prev?._stopVirtualizer?.();
+
+  // Incremental reuse: adopt the DOM of pages whose layout is unchanged. A
+  // typical keystroke only touches one page, so the common prefix [0,lo) and
+  // suffix (hiNew,end] of pages are byte-identical; only [lo,hiNew] is rebuilt.
+  // Balloon cards hang off the old root and die with it; highlight rects live
+  // inside page surfaces and are swept from adopted pages below before the
+  // overlay re-runs.
+  const prevPages = prev?._pages ?? [];
+  // Page adoption compares LAYOUT equality, and layout is zoom-independent —
+  // the zoom is baked into each page's painted DOM. Adopting across a zoom
+  // change would keep every page at the old scale (the in-place fit-to-width
+  // re-render was silently swallowed this way), so reuse requires same-zoom.
+  const canReuse =
+    prevPages.length > 0 &&
+    prev?._zoom === zoom &&
+    prev?._virtualized === virtualized &&
+    prev?._modelVersion === doc.modelVersion;
+  const samePage = (a: LaidOutPage, b: LaidOutPage, index: number): boolean =>
+    a === b ||
+    (layout._incremental === true
+      ? index < (layout._incrementalStructuralPrefixEnd ?? 0) && pageEq(a, b)
+      : pageEq(a, b));
+  const pages: PageRender[] = new Array(layout.pages.length);
+  const createRecord = (page: LaidOutPage): PageRender =>
+    virtualized ? renderEmptyPageRecord(page, zoom, options) : renderPageRecord(doc, page, zoom, options);
+  let reusedCount = 0;
+  // Changed-page window; the prefix/suffix outside it reuse prev's elements.
+  let lo = 0;
+  let hiNew = layout.pages.length - 1;
+  let hiOld = prevPages.length - 1;
+  if (canReuse) {
+    while (lo < layout.pages.length && lo < prevPages.length && samePage(layout.pages[lo], prevPages[lo].page, lo)) {
+      const pr = prevPages[lo];
+      pr.page = layout.pages[lo];
+      pages[lo] = pr;
+      lo++;
+    }
+    while (hiNew >= lo && hiOld >= lo && samePage(layout.pages[hiNew], prevPages[hiOld].page, hiNew)) {
+      const pr = prevPages[hiOld];
+      pr.page = layout.pages[hiNew];
+      pages[hiNew] = pr;
+      hiNew--;
+      hiOld--;
+    }
+    for (let i = lo; i <= hiNew; i++) pages[i] = createRecord(layout.pages[i]);
+    reusedCount = layout.pages.length - (hiNew - lo + 1);
+  } else {
+    for (let i = 0; i < layout.pages.length; i++) pages[i] = createRecord(layout.pages[i]);
+  }
+
+  // Mutate the previous root in place when we adopted its pages: splice out the
+  // stale changed-window elements and splice in the rebuilt ones, leaving the
+  // untouched prefix/suffix where they are. The old code moved EVERY page
+  // element into a fresh root and re-appended it to the container, which forces
+  // the browser to re-lay out the whole document — on a long doc that reflow
+  // dominates the keystroke even when a single page changed. Fall back to a
+  // fresh root on first render or if prev's root isn't mounted where expected.
+  const inPlace = canReuse && prev !== undefined && prev.root.parentNode === container;
+  let root: HTMLElement;
+  if (inPlace) {
+    root = prev!.root;
+    const anchor = prevPages[hiOld + 1]?.el ?? null;
+    for (let i = lo; i <= hiOld; i++) prevPages[i].el.remove();
+    if (hiNew >= lo) {
+      const frag = document.createDocumentFragment();
+      for (let i = lo; i <= hiNew; i++) frag.appendChild(pages[i].el);
+      root.insertBefore(frag, anchor);
+    }
+  } else {
+    root = document.createElement("div");
+    root.className = "dxw-pages";
+    root.style.display = "flex";
+    root.style.flexDirection = "column";
+    root.style.alignItems = "center";
+    root.style.gap = `${gap}px`;
+    root.style.padding = `${gap}px 0`;
+    for (const pr of pages) root.appendChild(pr.el);
+    container.appendChild(root);
+  }
+  // Equal-width PAGEREF updates keep their retained page geometry and item
+  // identity. Refresh the mounted glyphs while adopting those page records;
+  // virtualized offscreen pages will paint the new item text when mounted.
+  for (const page of pages) {
+    if (!page.mounted) continue;
+    for (const binding of page.bindings) {
+      if (binding.item.pageRef !== undefined && binding.el.textContent !== binding.item.text) {
+        binding.el.textContent = binding.item.text;
+      }
+    }
+  }
+  root.classList.toggle("dxw-virtualized", virtualized);
+
+  const drawComments = options.comments !== false && doc.comments.length > 0;
+
+  // Revoke object URLs owned by prev pages that were NOT adopted, then drop the
+  // old root (whatever is left in it is unreferenced now).
+  const kept = new Set(pages);
+  for (const pr of prevPages) {
+    if (!kept.has(pr)) for (const u of pr.urls) URL.revokeObjectURL(u);
+  }
+  // In-place renders keep prev's root as our own; only tear it down when we
+  // built a fresh one.
+  if (!inPlace) prev?.root.remove();
+
+  const perf = (globalThis as { __dxwPerf?: { lastReused?: number } }).__dxwPerf;
+  if (perf) perf.lastReused = reusedCount;
+
+  let frame = 0;
+  let handle: RenderHandle;
+
+  const refreshBindings = (): void => {
+    const mounted = pages.filter((p) => p.mounted);
+    handle.bindings = mounted.flatMap((p) => p.bindings);
+    const byText = new Map<XmlElement, TextBinding[]>();
+    for (const binding of handle.bindings) {
+      const t = binding.item.src?.t;
+      if (!t) continue;
+      const list = byText.get(t);
+      if (list) list.push(binding);
+      else byText.set(t, [binding]);
+    }
+    handle.bindingsByText = byText;
+    handle.grips = mounted.flatMap((p) => p.grips);
+    handle.images = mounted.flatMap((p) => p.images);
+    handle.drawings = mounted.flatMap((p) => p.drawings);
+    handle.wordarts = mounted.flatMap((p) => p.wordarts);
+  };
+
+  const clearComments = (): void => {
+    for (const page of pages) {
+      if (!page.mounted) continue;
+      for (const hl of Array.from(page.el.querySelectorAll(".dxw-comment-hl"))) hl.remove();
+      for (const el of Array.from(page.el.querySelectorAll<HTMLElement>("[data-dxw-comment]"))) {
+        delete el.dataset.dxwComment;
+      }
+    }
+    for (const card of Array.from(root.querySelectorAll(".dxw-comment-card"))) card.remove();
+    root.style.paddingRight = "";
+  };
+
+  const redrawComments = (): void => {
+    clearComments();
+    if (drawComments) {
+      renderComments(doc, root, handle.bindings, zoom, options.onDeleteComment, options.onReplyComment);
+    }
+  };
+
+  const wantedPages = (overscan = 2): Set<number> => {
+    const wanted = new Set<number>();
+    const top = container.scrollTop;
+    const bottom = top + Math.max(container.clientHeight, 1);
+    let y = gap;
+    let first = -1;
+    let last = -1;
+    for (let i = 0; i < pages.length; i++) {
+      const pageBottom = y + pages[i].page.height * zoom;
+      if (pageBottom >= top && y <= bottom) {
+        if (first < 0) first = i;
+        last = i;
+      }
+      y = pageBottom + gap;
+    }
+    if (first < 0) first = last = Math.max(0, pages.length - 1);
+    for (let i = Math.max(0, first - overscan); i <= Math.min(pages.length - 1, last + overscan); i++) wanted.add(i);
+    // Keep active caret/selection pages mounted even if the user scrolls away.
+    // The logical editor state then remains resolvable until it is cleared.
+    for (let i = 0; i < pages.length; i++) {
+      if (pages[i].mounted && pages[i].el.querySelector("[data-dxw-caret], .dxw-sel")) wanted.add(i);
+    }
+    return wanted;
+  };
+
+  const syncViewport = (notify: boolean, force = false, overscan = 2): void => {
+    if (!virtualized) return;
+    const wanted = wantedPages(overscan);
+    let changed = false;
+    for (const i of wanted) {
+      if (pages[i].mounted) continue;
+      mountPageRecord(doc, pages[i], zoom, options);
+      changed = true;
+    }
+    for (let i = 0; i < pages.length; i++) {
+      if (!wanted.has(i) && pages[i].mounted) {
+        unmountPageRecord(pages[i]);
+        changed = true;
+      }
+    }
+    if (!changed && !force) return;
+    refreshBindings();
+    if (drawComments || force) redrawComments();
+    if (notify) options.onViewportChange?.();
+  };
+
+  let settleTimer: ReturnType<typeof setTimeout> | undefined;
+  let syncedScrollTop = container.scrollTop;
+  let pendingOverscan = 2;
+  const scheduleViewport = (): void => {
+    const fast = Math.abs(container.scrollTop - syncedScrollTop) > Math.max(container.clientHeight, 1) * 2;
+    if (fast) {
+      pendingOverscan = 0;
+      if (settleTimer !== undefined) clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
+        settleTimer = undefined;
+        syncedScrollTop = container.scrollTop;
+        syncViewport(true);
+      }, 80);
+    }
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      const overscan = pendingOverscan;
+      pendingOverscan = 2;
+      syncedScrollTop = container.scrollTop;
+      syncViewport(true, false, overscan);
+    });
+  };
+
+  const stopVirtualizer = (): void => {
+    if (!virtualized) return;
+    container.removeEventListener("scroll", scheduleViewport);
+    window.removeEventListener("resize", scheduleViewport);
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    if (settleTimer !== undefined) clearTimeout(settleTimer);
+    settleTimer = undefined;
+  };
+
+  handle = {
+    root,
+    bindings: [],
+    bindingsByText: new Map(),
+    grips: [],
+    images: [],
+    drawings: [],
+    wordarts: [],
+    _pages: pages,
+    _hadComments: drawComments,
+    _zoom: zoom,
+    _virtualized: virtualized,
+    _modelVersion: doc.modelVersion,
+    _stopVirtualizer: stopVirtualizer,
+    updateViewport: () => syncViewport(true),
+    materializeAll: () => {
+      const mounted = pages.map((p) => p.mounted);
+      for (const page of pages) mountPageRecord(doc, page, zoom, options);
+      refreshBindings();
+      redrawComments();
+      return () => {
+        for (let i = 0; i < pages.length; i++) {
+          if (!mounted[i]) unmountPageRecord(pages[i]);
+        }
+        refreshBindings();
+        redrawComments();
+        options.onViewportChange?.();
+      };
+    },
+    destroy: () => {
+      stopVirtualizer();
+      for (const pr of pages) for (const u of pr.urls) URL.revokeObjectURL(u);
+      root.remove();
+    },
+  };
+
+  if (virtualized) {
+    // Reused page records may already match the wanted viewport. Force the
+    // first pass so this new handle still receives their binding indexes.
+    syncViewport(false, true);
+    container.addEventListener("scroll", scheduleViewport, { passive: true });
+    window.addEventListener("resize", scheduleViewport);
+  } else {
+    refreshBindings();
+    redrawComments();
+  }
+  return handle;
+}
+
+/**
+ * Print the rendered pages (browser print -> paper or PDF): clones the page
+ * DOM into a hidden same-origin iframe sized to the document's page, strips
+ * screen chrome (shadows, gaps), and invokes the print dialog.
+ */
+export function printPages(root: HTMLElement, pageWidthPx: number, pageHeightPx: number): void {
+  const iframe = document.createElement("iframe");
+  iframe.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden;";
+  document.body.appendChild(iframe);
+  const idoc = iframe.contentDocument;
+  if (!idoc) return;
+  idoc.open();
+  idoc.write("<!doctype html><html><head></head><body></body></html>");
+  idoc.close();
+  const base = idoc.createElement("base");
+  base.href = document.location.href;
+  idoc.head.appendChild(base);
+  // Carry over the host page's styles (webfonts, the dxw stylesheet).
+  for (const node of Array.from(document.head.querySelectorAll("style, link[rel=stylesheet]"))) {
+    idoc.head.appendChild(idoc.importNode(node, true));
+  }
+  const style = idoc.createElement("style");
+  style.textContent = `
+    @page { size: ${pageWidthPx / 96}in ${pageHeightPx / 96}in; margin: 0; }
+    html, body { margin: 0; padding: 0; }
+    .dxw-pages { display: block !important; padding: 0 !important; gap: 0 !important; }
+    .dxw-pages, .dxw-pages * {
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    .dxw-page { box-shadow: none !important; margin: 0 !important; break-after: page; }
+    .dxw-comment-card, .dxw-hf-marker { display: none !important; }
+  `;
+  idoc.head.appendChild(style);
+  idoc.body.appendChild(idoc.importNode(root, true));
+  const win = iframe.contentWindow;
+  const cleanup = () => setTimeout(() => iframe.remove(), 500);
+  if (win) {
+    win.addEventListener("afterprint", cleanup);
+    // Give cloned images/fonts a beat to resolve before the dialog.
+    setTimeout(() => {
+      win.focus();
+      win.print();
+    }, 150);
+    setTimeout(cleanup, 60_000);
+  }
+}
+
+function renderPage(
+  doc: DocxDocument,
+  page: LaidOutPage,
+  zoom: number,
+  urls: string[],
+  options: RenderOptions,
+  bindings: TextBinding[],
+  grips: GripBinding[],
+  images: ImageBinding[],
+  drawings: DrawingBinding[],
+  wordarts: WordArtBinding[],
+): HTMLElement {
+  const el = renderPageShell(page, zoom, options);
+
+  // Inner surface scaled by zoom so item coordinates stay in layout px.
+  const surface = document.createElement("div");
+  surface.style.position = "absolute";
+  surface.style.left = "0";
+  surface.style.top = "0";
+  surface.style.width = `${page.width}px`;
+  surface.style.height = `${page.height}px`;
+  surface.style.transformOrigin = "0 0";
+  surface.style.isolation = "isolate";
+  if (zoom !== 1) surface.style.transform = `scale(${zoom})`;
+  if (options.interactive) {
+    surface.style.cursor = "text";
+    // Native selection flickers over absolutely-positioned spans; the editor
+    // paints its own selection layer instead.
+    surface.style.userSelect = "none";
+    (surface.style as CSSStyleDeclaration & { webkitUserSelect?: string }).webkitUserSelect = "none";
+  }
+  el.appendChild(surface);
+
+  let itemIndex = -1;
+  for (const item of page.items) {
+    itemIndex++;
+    const isHf = itemIndex >= page.hfStart;
+    if (item.kind === "grip") {
+      if (!options.interactive) continue;
+      const g = document.createElement("div");
+      g.style.position = "absolute";
+      if (item.axis === "col") {
+        g.style.left = `${item.x - 3}px`;
+        g.style.top = `${item.y1}px`;
+        g.style.width = "6px";
+        g.style.height = `${item.y2 - item.y1}px`;
+        g.style.cursor = "col-resize";
+      } else if (item.axis === "row") {
+        g.style.left = `${item.x}px`;
+        g.style.top = `${item.y1 - 3}px`;
+        g.style.width = `${(item.x2 ?? item.x) - item.x}px`;
+        g.style.height = "6px";
+        g.style.cursor = "row-resize";
+      } else {
+        g.style.left = `${item.x - 24}px`;
+        g.style.top = `${item.y1 - 24}px`;
+        g.style.width = "22px";
+        g.style.height = "22px";
+        g.style.display = "grid";
+        g.style.placeItems = "center";
+        g.style.boxSizing = "border-box";
+        g.style.border = "1px solid #7f7f7f";
+        g.style.background = "#ffffff";
+        g.style.color = "#3f3f3f";
+        g.style.cursor = "move";
+        g.style.opacity = "0";
+        g.style.pointerEvents = "none";
+        g.style.boxShadow = "0 1px 1px rgba(0,0,0,.08)";
+        g.title = "Move table";
+        g.dataset.dxwTableMove = "1";
+        g.innerHTML =
+          '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square">' +
+          '<path d="M8 1.5v13M1.5 8h13M8 1.5 5.7 3.8M8 1.5l2.3 2.3M8 14.5l-2.3-2.3M8 14.5l2.3-2.3M1.5 8l2.3-2.3M1.5 8l2.3 2.3M14.5 8l-2.3-2.3M14.5 8l-2.3 2.3"/></svg>';
+      }
+      g.style.zIndex = item.axis === "move" ? "7" : "5";
+      g.dataset.dxwItemKind = item.kind;
+      g.dataset.dxwGrip = String(grips.length);
+      surface.appendChild(g);
+      grips.push({ el: g, item });
+      continue;
+    }
+    // Drawing hit overlays only exist in the editor; skip in read-only.
+    if (item.kind === "drawingHit" && !options.interactive) continue;
+    const node = renderItem(doc, item, urls, options.interactive === true);
+    if (node) {
+      node.dataset.dxwItemKind = item.kind;
+      if ((item.kind === "rect" || item.kind === "edge") && item.role) {
+        node.dataset.dxwRole = item.role;
+      }
+      if (item.kind === "text") {
+        node.dataset.dxwFontFamily = item.font.paintFamily ?? item.font.family;
+        node.dataset.dxwFontSize = String(item.font.size);
+        node.dataset.dxwFontWeight = item.font.bold ? "700" : "400";
+        node.dataset.dxwFontStyle = item.font.italic ? "italic" : "normal";
+        if (item.textboxStory) node.dataset.dxwTextboxStory = "1";
+      }
+      if (item.kind === "drawingHit" && item.textboxStory) node.dataset.dxwTextboxStoryObject = "1";
+      if (isHf) node.dataset.dxwHf = "1";
+      // Interactive checkbox glyphs get a pointer affordance + hit marker so a
+      // click toggles them (the editor consumes the mousedown).
+      if (item.kind === "text" && options.interactive &&
+          checkboxStateElement(item.src?.run, item.src?.t)) {
+        node.style.cursor = "pointer";
+        node.dataset.dxwCheckbox = "1";
+      }
+      surface.appendChild(node);
+      if (item.kind === "text") bindings.push({ el: node, item });
+      if (item.kind === "image") {
+        (node as HTMLImageElement).draggable = false;
+        (node as HTMLImageElement).style.cursor = "move";
+        images.push({ el: node, item });
+      }
+      if (item.kind === "drawingHit") drawings.push({ el: node, item });
+      if (item.kind === "wordart" && options.interactive) {
+        // Make the watermark an opaque hit target so a click selects it
+        // instead of dropping a caret in the text behind. Only the stretched
+        // ink (the inner span) captures — the box's empty corners stay
+        // click-through, so tapping just outside the art still edits the body.
+        node.dataset.dxwWordart = "1";
+        node.style.pointerEvents = "none";
+        const ink = node.firstElementChild as HTMLElement | null;
+        if (ink) {
+          ink.style.pointerEvents = "auto";
+          ink.style.cursor = "pointer";
+          ink.dataset.dxwWordartInk = "1";
+        }
+        wordarts.push({ el: node, item });
+      }
+    }
+  }
+  const moveGrips = grips.filter((binding) => binding.item.axis === "move");
+  if (moveGrips.length > 0) {
+    let armed: GripBinding | undefined;
+    let disarmTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelDisarm = () => {
+      if (disarmTimer !== undefined) clearTimeout(disarmTimer);
+      disarmTimer = undefined;
+    };
+    const scheduleDisarm = () => {
+      if (disarmTimer !== undefined) return;
+      disarmTimer = setTimeout(() => {
+        armed = undefined;
+        for (const binding of moveGrips) {
+          binding.el.style.opacity = "0";
+          binding.el.style.pointerEvents = "none";
+        }
+        disarmTimer = undefined;
+      }, 800);
+    };
+    surface.addEventListener("mousemove", (event) => {
+      const rect = surface.getBoundingClientRect();
+      const x = (event.clientX - rect.left) / zoom;
+      const y = (event.clientY - rect.top) / zoom;
+      let hovered: GripBinding | undefined;
+      for (const binding of moveGrips) {
+        const item = binding.item;
+        const overTable =
+          x >= item.x && x <= (item.x2 ?? item.x) && y >= item.y1 && y <= item.y2;
+        if (overTable) hovered = binding;
+      }
+      if (hovered) {
+        armed = hovered;
+        cancelDisarm();
+      }
+      if (armed) {
+        const item = armed.item;
+        const handleLeft = parseFloat(armed.el.style.left);
+        const handleTop = parseFloat(armed.el.style.top);
+        const overTable =
+          x >= item.x && x <= (item.x2 ?? item.x) && y >= item.y1 && y <= item.y2;
+        const overHandle =
+          x >= handleLeft && x <= handleLeft + 22 && y >= handleTop && y <= handleTop + 22;
+        const overCorner =
+          x >= handleLeft && x <= item.x + 2 && y >= handleTop && y <= item.y1 + 2;
+        if (overTable || overHandle || overCorner) cancelDisarm();
+        else scheduleDisarm();
+      }
+      for (const binding of moveGrips) {
+        const handleLeft = parseFloat(binding.el.style.left);
+        const handleTop = parseFloat(binding.el.style.top);
+        const overHandle =
+          x >= handleLeft && x <= handleLeft + 22 && y >= handleTop && y <= handleTop + 22;
+        const active = armed === binding;
+        binding.el.style.opacity = active ? "1" : "0";
+        binding.el.style.pointerEvents = active && overHandle ? "auto" : "none";
+      }
+    });
+    surface.addEventListener("mouseleave", () => {
+      scheduleDisarm();
+    });
+    surface.addEventListener("mouseenter", cancelDisarm);
+  }
+  return el;
+}
+
+/**
+ * Word-style review comments: highlight each commented range and hang a
+ * balloon in the rail right of the page, vertically aligned with the first
+ * commented line (stacked downward when balloons would overlap). Runs after
+ * the root is in the live DOM — balloon stacking measures real heights.
+ */
+function renderComments(
+  doc: DocxDocument,
+  root: HTMLElement,
+  bindings: TextBinding[],
+  zoom: number,
+  onDelete?: (id: string) => void,
+  onReply?: (id: string, text: string) => void,
+): void {
+  const allAnchors = doc.commentAnchors();
+  if (allAnchors.size === 0) return;
+
+  // Replies share the parent's range and render inside its balloon — only
+  // top-level comments get their own highlight and balloon.
+  const replyIds = new Set(doc.comments.filter((c) => c.parentId).map((c) => c.id));
+  const repliesByParent = new Map<string, typeof doc.comments>();
+  for (const c of doc.comments) {
+    if (!c.parentId) continue;
+    const list = repliesByParent.get(c.parentId);
+    if (list) list.push(c);
+    else repliesByParent.set(c.parentId, [c]);
+  }
+  const anchors = new Map([...allAnchors].filter(([id]) => !replyIds.has(id)));
+
+  const idsByT = new Map<unknown, string[]>();
+  for (const [id, ts] of anchors) {
+    for (const t of ts) {
+      const list = idsByT.get(t);
+      if (list) list.push(id);
+      else idsByT.set(t, [id]);
+    }
+  }
+
+  // One pass buckets each anchored binding under every comment covering it,
+  // in document order (bindings are already in paint order). The highlights
+  // and balloon anchors below then iterate only a comment's own bindings —
+  // scanning ALL bindings once per comment was O(comments x bindings), which
+  // is quadratic on a many-comment doc and re-runs on every keystroke.
+  const bindingsByComment = new Map<string, TextBinding[]>();
+  for (const b of bindings) {
+    const t = b.item.src?.t;
+    if (!t) continue;
+    const ids = idsByT.get(t);
+    if (!ids) continue;
+    b.el.dataset.dxwComment = ids.join(" ");
+    for (const id of ids) {
+      const list = bindingsByComment.get(id);
+      if (list) list.push(b);
+      else bindingsByComment.set(id, [b]);
+    }
+  }
+
+  // Continuous per-line highlight rects (word-granular spans would leave
+  // gaps at every space if each span carried its own background).
+  for (const [id] of anchors) {
+    let run: { surface: HTMLElement; top: number; height: number; x0: number; x1: number } | null = null;
+    const flush = (): void => {
+      if (run && run.x1 > run.x0) {
+        const hl = document.createElement("div");
+        hl.className = "dxw-comment-hl";
+        hl.dataset.dxwCommentId = id;
+        hl.style.cssText =
+          `position:absolute;left:${run.x0}px;top:${run.top}px;width:${run.x1 - run.x0}px;` +
+          `height:${run.height}px;pointer-events:none;z-index:3;`;
+        run.surface.appendChild(hl);
+      }
+      run = null;
+    };
+    for (const b of bindingsByComment.get(id) ?? []) {
+      const surface = b.el.parentElement;
+      if (!surface) continue;
+      const x0 = b.item.x;
+      const x1 = b.item.x + b.item.width;
+      if (run && (run.surface !== surface || run.top !== b.item.lineTop)) flush();
+      if (!run) run = { surface, top: b.item.lineTop, height: b.item.lineHeight, x0, x1 };
+      else {
+        run.x0 = Math.min(run.x0, x0);
+        run.x1 = Math.max(run.x1, x1);
+        run.height = Math.max(run.height, b.item.lineHeight);
+      }
+    }
+    flush();
+  }
+
+  // Reserve the balloon rail before reading page offsets — the flex
+  // centering shifts pages left once the padding is applied.
+  root.style.position = "relative";
+  root.style.paddingRight = `${COMMENT_RAIL_WIDTH + 24}px`;
+
+  // Balloons in document order (each comment's bucket is already in paint
+  // order, so its first entry is the anchor line).
+  const placed: { comment: (typeof doc.comments)[number]; binding: TextBinding }[] = [];
+  for (const comment of doc.comments) {
+    if (comment.parentId) continue;
+    const first = bindingsByComment.get(comment.id)?.[0];
+    if (first) placed.push({ comment, binding: first });
+  }
+  let lastBottom = -Infinity;
+  for (const { comment, binding } of placed
+    .map((p) => ({
+      ...p,
+      pageEl: p.binding.el.closest(".dxw-page") as HTMLElement | null,
+    }))
+    .filter((p) => p.pageEl)
+    .sort(
+      (p, q) =>
+        p.pageEl!.offsetTop + p.binding.item.lineTop * zoom - (q.pageEl!.offsetTop + q.binding.item.lineTop * zoom),
+    )) {
+    const pageEl = binding.el.closest(".dxw-page") as HTMLElement;
+    const card = document.createElement("div");
+    card.className = "dxw-comment-card";
+    card.dataset.dxwCommentId = comment.id;
+    const when = comment.date ? new Date(comment.date) : null;
+    const dateText = when && !isNaN(when.getTime()) ? when.toLocaleDateString() : "";
+
+    const head = document.createElement("div");
+    head.className = "dxw-comment-head";
+    const avatar = document.createElement("div");
+    avatar.className = "dxw-comment-avatar";
+    avatar.textContent = initialsOf(comment.author, comment.initials);
+    avatar.style.background = avatarColor(comment.author);
+    const who = document.createElement("div");
+    who.className = "dxw-comment-who";
+    const author = document.createElement("div");
+    author.className = "dxw-comment-author";
+    author.textContent = comment.author || "Comment";
+    const meta = document.createElement("div");
+    meta.className = "dxw-comment-date";
+    meta.textContent = dateText;
+    who.append(author, meta);
+    head.append(avatar, who);
+    if (onDelete) {
+      const del = document.createElement("button");
+      del.className = "dxw-comment-delete";
+      del.title = "Delete comment";
+      del.textContent = "×";
+      del.addEventListener("mousedown", (e) => e.stopPropagation());
+      del.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onDelete(comment.id);
+      });
+      head.append(del);
+    }
+
+    const body = document.createElement("div");
+    body.className = "dxw-comment-text";
+    body.textContent = comment.text;
+    card.append(head, body);
+
+    // Reply thread, nested inside the parent balloon like Word.
+    for (const reply of repliesByParent.get(comment.id) ?? []) {
+      const row = document.createElement("div");
+      row.className = "dxw-comment-reply";
+      const rHead = document.createElement("div");
+      rHead.className = "dxw-comment-head";
+      const rAvatar = document.createElement("div");
+      rAvatar.className = "dxw-comment-avatar";
+      rAvatar.textContent = initialsOf(reply.author, reply.initials);
+      rAvatar.style.background = avatarColor(reply.author);
+      const rWho = document.createElement("div");
+      rWho.className = "dxw-comment-who";
+      const rAuthor = document.createElement("div");
+      rAuthor.className = "dxw-comment-author";
+      rAuthor.textContent = reply.author || "Reply";
+      const rWhen = reply.date ? new Date(reply.date) : null;
+      const rMeta = document.createElement("div");
+      rMeta.className = "dxw-comment-date";
+      rMeta.textContent = rWhen && !isNaN(rWhen.getTime()) ? rWhen.toLocaleDateString() : "";
+      rWho.append(rAuthor, rMeta);
+      rHead.append(rAvatar, rWho);
+      if (onDelete) {
+        const rDel = document.createElement("button");
+        rDel.className = "dxw-comment-delete";
+        rDel.title = "Delete reply";
+        rDel.textContent = "×";
+        rDel.addEventListener("mousedown", (e) => e.stopPropagation());
+        rDel.addEventListener("click", (e) => {
+          e.stopPropagation();
+          onDelete(reply.id);
+        });
+        rHead.append(rDel);
+      }
+      const rBody = document.createElement("div");
+      rBody.className = "dxw-comment-text";
+      rBody.textContent = reply.text;
+      row.append(rHead, rBody);
+      card.append(row);
+    }
+
+    if (onReply) {
+      const input = document.createElement("input");
+      input.className = "dxw-comment-reply-input";
+      input.placeholder = "Reply…";
+      // The editor listens on the container — keep typing out of the doc.
+      for (const evt of ["mousedown", "mouseup", "click", "keydown", "keyup"] as const) {
+        input.addEventListener(evt, (e) => e.stopPropagation());
+      }
+      input.addEventListener("keydown", (e) => {
+        if ((e as KeyboardEvent).key === "Enter" && input.value.trim()) {
+          onReply(comment.id, input.value.trim());
+        }
+      });
+      card.append(input);
+    }
+
+    // Pages are flex-centered in the root (which reserves the rail via
+    // padding-right), so anchor the balloon to the page's right edge with a
+    // calc — a static pixel offset would stay put when a window resize
+    // re-centers the pages.
+    const railPad = COMMENT_RAIL_WIDTH + 24;
+    card.style.left = `calc(50% + ${Math.round(pageEl.offsetWidth / 2 - railPad / 2 + 12)}px)`;
+    root.appendChild(card);
+    const top = Math.max(pageEl.offsetTop + binding.item.lineTop * zoom, lastBottom + 8);
+    card.style.top = `${top}px`;
+    lastBottom = top + card.offsetHeight;
+
+    // Hover linking, both directions.
+    card.addEventListener("mouseenter", () => setCommentHot(root, comment.id, true));
+    card.addEventListener("mouseleave", () => setCommentHot(root, comment.id, false));
+  }
+
+  root.addEventListener("mouseover", (e) => {
+    const span = (e.target as HTMLElement).closest?.("[data-dxw-comment]") as HTMLElement | null;
+    if (span) for (const id of span.dataset.dxwComment!.split(" ")) setCommentHot(root, id, true);
+  });
+  root.addEventListener("mouseout", (e) => {
+    const span = (e.target as HTMLElement).closest?.("[data-dxw-comment]") as HTMLElement | null;
+    if (span) for (const id of span.dataset.dxwComment!.split(" ")) setCommentHot(root, id, false);
+  });
+}
+
+const COMMENT_RAIL_WIDTH = 232;
+
+function initialsOf(author: string, initials?: string): string {
+  if (initials) return initials.slice(0, 2).toUpperCase();
+  const parts = author.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  return ((parts[0][0] ?? "") + (parts.length > 1 ? parts[parts.length - 1][0] : "")).toUpperCase();
+}
+
+/** Stable per-author avatar color, like Word's reviewer colors. */
+function avatarColor(author: string): string {
+  const palette = ["#1a73e8", "#188038", "#a50e0e", "#8430ce", "#007b83", "#b06000"];
+  let h = 0;
+  for (let i = 0; i < author.length; i++) h = (h * 31 + author.charCodeAt(i)) | 0;
+  return palette[Math.abs(h) % palette.length];
+}
+
+function setCommentHot(root: HTMLElement, id: string, hot: boolean): void {
+  for (const card of Array.from(root.querySelectorAll<HTMLElement>(".dxw-comment-card"))) {
+    if (card.dataset.dxwCommentId === id) card.classList.toggle("dxw-hot", hot);
+  }
+  for (const hl of Array.from(root.querySelectorAll<HTMLElement>(".dxw-comment-hl"))) {
+    if (hl.dataset.dxwCommentId === id) hl.classList.toggle("dxw-hot", hot);
+  }
+}
+
+/** One-time stylesheet for editing chrome (header/footer mode dimming). */
+function ensureStylesheet(): void {
+  if (document.getElementById("dxw-style")) return;
+  const style = document.createElement("style");
+  style.id = "dxw-style";
+  style.textContent = `
+.dxw-page span { font-kerning: none; font-variant-ligatures: none; }
+.dxw-hf-mode .dxw-page span:not([data-dxw-hf]),
+.dxw-hf-mode .dxw-page a:not([data-dxw-hf]),
+.dxw-hf-mode .dxw-page img:not([data-dxw-hf]) { opacity: .45; }
+.dxw-body-mode .dxw-page span[data-dxw-hf]:not([data-dxw-textbox-story]),
+.dxw-body-mode .dxw-page a[data-dxw-hf]:not([data-dxw-textbox-story]),
+.dxw-body-mode .dxw-page img[data-dxw-hf] { opacity: .55; }
+.dxw-body-mode .dxw-page [data-dxw-drawing][data-dxw-hf]:not([data-dxw-textbox-story-object]) { pointer-events: none; }
+.dxw-comment-hl { background: var(--dxw-comment-hl, rgba(255, 200, 90, .38)); }
+.dxw-comment-hl.dxw-hot { background: var(--dxw-comment-hl-active, rgba(255, 170, 0, .55)); }
+.dxw-comment-card {
+  position: absolute;
+  width: 220px;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  background: var(--dxw-comment-bg, #fff);
+  border: 1px solid var(--dxw-comment-border, #e0e0e0);
+  border-radius: 6px;
+  box-shadow: 0 1px 2px rgba(0,0,0,.10);
+  font: 12px system-ui, sans-serif;
+  color: var(--dxw-comment-fg, #3c4043);
+  z-index: 3;
+}
+.dxw-comment-card.dxw-hot { border-color: var(--dxw-accent, #1a73e8); box-shadow: 0 2px 8px rgba(26,115,232,.25); }
+.dxw-comment-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.dxw-comment-avatar {
+  width: 24px; height: 24px; border-radius: 50%; flex: none;
+  color: #fff; font-size: 10px; font-weight: 600;
+  display: flex; align-items: center; justify-content: center;
+}
+.dxw-comment-who { min-width: 0; }
+.dxw-comment-author { font-weight: 600; line-height: 1.2; overflow-wrap: break-word; }
+.dxw-comment-date { color: #5f6368; font-size: 11px; line-height: 1.2; }
+.dxw-comment-delete {
+  margin-left: auto; flex: none; border: none; background: transparent;
+  width: 20px; height: 20px; border-radius: 4px; cursor: pointer;
+  color: #5f6368; font-size: 15px; line-height: 1; padding: 0;
+  visibility: hidden;
+}
+.dxw-comment-card:hover .dxw-comment-delete { visibility: visible; }
+.dxw-comment-delete:hover { background: #f1f3f4; color: #a50e0e; }
+.dxw-comment-text { white-space: pre-wrap; overflow-wrap: break-word; }
+.dxw-comment-reply { margin-top: 8px; padding: 8px 0 0 10px; border-top: 1px solid #f1f3f4; border-left: 2px solid #e8eaed; }
+.dxw-comment-reply-input {
+  width: 100%; box-sizing: border-box; margin-top: 8px;
+  border: 1px solid #dadce0; border-radius: 12px; padding: 4px 10px;
+  font: 12px system-ui, sans-serif; color: #3c4043; outline: none;
+}
+.dxw-comment-reply-input:focus { border-color: var(--dxw-accent, #1a73e8); }
+/* Compact (phone/tablet) chrome: the balloon rail would force horizontal
+   scroll on a narrow viewport, so the host tags the scroll container
+   .dxw-narrow — reclaim the reserved rail and collapse balloons behind their
+   highlights. Tapping commented text (handled in the react host) re-opens the
+   comment as a floating sheet anchored to the bottom of the viewport. */
+.dxw-narrow .dxw-pages { padding-right: 0 !important; }
+.dxw-narrow .dxw-comment-hl { background: var(--dxw-comment-hl, rgba(255, 200, 90, .5)); }
+.dxw-narrow .dxw-comment-card { display: none; }
+.dxw-narrow .dxw-comment-card.dxw-open {
+  display: block !important;
+  position: fixed !important;
+  left: 50% !important; right: auto !important;
+  top: auto !important; bottom: 12px !important;
+  transform: translateX(-50%) !important;
+  width: min(360px, 92vw) !important;
+  max-height: 55vh; overflow: auto; z-index: 60;
+  box-shadow: 0 6px 28px rgba(0,0,0,.32);
+}
+/* The floating sheet dismisses on tap-outside; keep the delete (×) out of the
+   way so it can't be mistaken for a close button and lose a comment. */
+.dxw-narrow .dxw-comment-card.dxw-open .dxw-comment-delete { display: none; }
+`;
+  document.head.appendChild(style);
+}
+
+const CHART_COLORS = ["#4472c4", "#ed7d31", "#a5a5a5", "#ffc000", "#5b9bd5", "#70ad47"];
+
+function renderChart(item: ChartItem): HTMLElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${item.width} ${item.height}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", item.data.title || "Chart");
+  svg.dataset.dxwChart = "1";
+  svg.style.cssText = `position:absolute;left:${item.x}px;top:${item.y}px;width:${item.width}px;height:${item.height}px;pointer-events:none;overflow:visible`;
+
+  const node = (name: string, attrs: Record<string, string | number> = {}, text?: string): SVGElement => {
+    const result = document.createElementNS(ns, name);
+    for (const [key, value] of Object.entries(attrs)) result.setAttribute(key, String(value));
+    if (text !== undefined) result.textContent = text;
+    return result;
+  };
+  const addText = (x: number, y: number, text: string, attrs: Record<string, string | number> = {}): void => {
+    svg.appendChild(node("text", { x, y, fill: "#595959", "font-family": "Arial, sans-serif", "font-size": 10, ...attrs }, text));
+  };
+
+  svg.appendChild(node("rect", { x: 0, y: 0, width: item.width, height: item.height, fill: "#fff" }));
+  const titleHeight = item.data.title ? 30 : 12;
+  if (item.data.title) addText(item.width / 2, 20, item.data.title, { "text-anchor": "middle", fill: "#404040", "font-size": 15, "font-weight": 600 });
+  const legendWidth = item.data.series.length > 1 ? Math.min(104, item.width * 0.24) : 0;
+  const plot = { x: 48, y: titleHeight + 5, width: Math.max(item.width - 62 - legendWidth, 40), height: Math.max(item.height - titleHeight - 42, 40) };
+
+  if (item.data.type === "pie") {
+    const values = item.data.series[0]?.values ?? [];
+    const total = values.reduce((sum, value) => sum + Math.max(value, 0), 0) || 1;
+    const radius = Math.max(Math.min(plot.width, plot.height) * 0.42, 8);
+    const cx = plot.x + plot.width / 2;
+    const cy = plot.y + plot.height / 2;
+    let angle = -Math.PI / 2;
+    values.forEach((value, index) => {
+      const next = angle + (Math.max(value, 0) / total) * Math.PI * 2;
+      const x1 = cx + Math.cos(angle) * radius;
+      const y1 = cy + Math.sin(angle) * radius;
+      const x2 = cx + Math.cos(next) * radius;
+      const y2 = cy + Math.sin(next) * radius;
+      const large = next - angle > Math.PI ? 1 : 0;
+      svg.appendChild(node("path", {
+        d: `M ${cx} ${cy} L ${x1} ${y1} A ${radius} ${radius} 0 ${large} 1 ${x2} ${y2} Z`,
+        fill: CHART_COLORS[index % CHART_COLORS.length], stroke: "#fff", "stroke-width": 1,
+      }));
+      angle = next;
+    });
+    const lx = plot.x + plot.width + 8;
+    item.data.categories.forEach((category, index) => {
+      const y = plot.y + 10 + index * 16;
+      svg.appendChild(node("rect", { x: lx, y: y - 8, width: 9, height: 9, fill: CHART_COLORS[index % CHART_COLORS.length] }));
+      addText(lx + 14, y, category);
+    });
+    return svg as unknown as HTMLElement;
+  }
+
+  const allValues = item.data.series.flatMap((series) => series.values);
+  const low = Math.min(0, ...allValues);
+  const high = Math.max(0, ...allValues);
+  const range = high - low || 1;
+  const valueY = (value: number) => plot.y + plot.height - ((value - low) / range) * plot.height;
+  const valueX = (value: number) => plot.x + ((value - low) / range) * plot.width;
+  for (let step = 0; step <= 4; step++) {
+    const value = low + (range * step) / 4;
+    if (item.data.type === "bar") {
+      const x = valueX(value);
+      svg.appendChild(node("line", { x1: x, y1: plot.y, x2: x, y2: plot.y + plot.height, stroke: "#d9d9d9", "stroke-width": 1 }));
+      addText(x, plot.y + plot.height + 15, Number(value.toFixed(2)).toString(), { "text-anchor": "middle" });
+    } else {
+      const y = valueY(value);
+      svg.appendChild(node("line", { x1: plot.x, y1: y, x2: plot.x + plot.width, y2: y, stroke: "#d9d9d9", "stroke-width": 1 }));
+      addText(plot.x - 6, y + 3, Number(value.toFixed(2)).toString(), { "text-anchor": "end" });
+    }
+  }
+
+  const categoryCount = Math.max(item.data.categories.length, 1);
+  const seriesCount = Math.max(item.data.series.length, 1);
+  const labelEvery = Math.max(1, Math.ceil(categoryCount / 8));
+  if (item.data.type === "bar") {
+    const band = plot.height / categoryCount;
+    const barHeight = Math.max((band * 0.72) / seriesCount, 1);
+    item.data.categories.forEach((category, categoryIndex) => {
+      if (categoryIndex % labelEvery === 0) addText(plot.x - 6, plot.y + band * (categoryIndex + 0.5) + 3, category, { "text-anchor": "end" });
+      item.data.series.forEach((series, seriesIndex) => {
+        const value = series.values[categoryIndex] ?? 0;
+        const zero = valueX(0);
+        const edge = valueX(value);
+        svg.appendChild(node("rect", {
+          x: Math.min(zero, edge), y: plot.y + categoryIndex * band + (band - barHeight * seriesCount) / 2 + seriesIndex * barHeight,
+          width: Math.max(Math.abs(edge - zero), 0.5), height: barHeight,
+          fill: CHART_COLORS[seriesIndex % CHART_COLORS.length],
+        }));
+      });
+    });
+  } else {
+    const band = plot.width / categoryCount;
+    item.data.categories.forEach((category, index) => {
+      if (index % labelEvery === 0) addText(plot.x + band * (index + 0.5), plot.y + plot.height + 15, category, { "text-anchor": "middle" });
+    });
+    if (item.data.type === "column") {
+      const barWidth = Math.max((band * 0.72) / seriesCount, 1);
+      item.data.series.forEach((series, seriesIndex) => series.values.forEach((value, categoryIndex) => {
+        const zero = valueY(0);
+        const edge = valueY(value);
+        svg.appendChild(node("rect", {
+          x: plot.x + categoryIndex * band + (band - barWidth * seriesCount) / 2 + seriesIndex * barWidth,
+          y: Math.min(zero, edge), width: barWidth, height: Math.max(Math.abs(edge - zero), 0.5),
+          fill: CHART_COLORS[seriesIndex % CHART_COLORS.length],
+        }));
+      }));
+    } else {
+      item.data.series.forEach((series, seriesIndex) => {
+        const points = series.values.map((value, index) => `${plot.x + band * (index + 0.5)},${valueY(value)}`).join(" ");
+        svg.appendChild(node("polyline", { points, fill: "none", stroke: CHART_COLORS[seriesIndex % CHART_COLORS.length], "stroke-width": 2 }));
+        series.values.forEach((value, index) => svg.appendChild(node("circle", {
+          cx: plot.x + band * (index + 0.5), cy: valueY(value), r: 2.5,
+          fill: "#fff", stroke: CHART_COLORS[seriesIndex % CHART_COLORS.length], "stroke-width": 1.5,
+        })));
+      });
+    }
+  }
+
+  if (item.data.series.length > 1) {
+    const x = plot.x + plot.width + 10;
+    item.data.series.forEach((series, index) => {
+      const y = plot.y + 11 + index * 17;
+      svg.appendChild(node("rect", { x, y: y - 8, width: 10, height: 10, fill: CHART_COLORS[index % CHART_COLORS.length] }));
+      addText(x + 15, y, series.name);
+    });
+  }
+  return svg as unknown as HTMLElement;
+}
+
+function setItemLayer(
+  element: HTMLElement | SVGElement,
+  item: { behind?: boolean; front?: boolean; z?: number },
+  frontLayer = 1,
+): void {
+  if (item.behind) element.style.zIndex = "-1";
+  else if (item.z !== undefined) element.style.zIndex = String(item.z);
+  else if (item.front) element.style.zIndex = String(frontLayer);
+}
+
+function renderItem(doc: DocxDocument, item: PageItem, urls: string[], interactive: boolean): HTMLElement | null {
+  switch (item.kind) {
+    case "rect": {
+      const el = document.createElement("div");
+      el.style.position = "absolute";
+      el.style.left = `${item.x}px`;
+      el.style.top = `${item.y}px`;
+      el.style.width = `${item.width}px`;
+      el.style.height = `${item.height}px`;
+      el.style.background = item.fill;
+      if (item.rotate) {
+        el.style.transform = `rotate(${item.rotate.deg}deg)`;
+        el.style.transformOrigin = `${item.rotate.ox}px ${item.rotate.oy}px`;
+      }
+      setItemLayer(el, item);
+      return el;
+    }
+    case "path": {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("viewBox", `0 0 ${item.viewW} ${item.viewH}`);
+      svg.setAttribute("preserveAspectRatio", "none");
+      svg.style.position = "absolute";
+      svg.style.left = `${item.x}px`;
+      svg.style.top = `${item.y}px`;
+      svg.style.width = `${item.width}px`;
+      svg.style.height = `${item.height}px`;
+      svg.style.overflow = "visible";
+      if (item.rotate) {
+        svg.style.transform = `rotate(${item.rotate.deg}deg)`;
+        svg.style.transformOrigin = `${item.rotate.ox}px ${item.rotate.oy}px`;
+      }
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", item.d);
+      path.setAttribute("fill", item.fill ?? "none");
+      if (item.stroke) {
+        path.setAttribute("stroke", item.stroke.color);
+        path.setAttribute("stroke-width", String(item.stroke.width));
+        if (item.stroke.opacity !== undefined) path.setAttribute("stroke-opacity", String(item.stroke.opacity));
+        // Stroke width is meant in page px, not viewBox units.
+        path.setAttribute("vector-effect", "non-scaling-stroke");
+      }
+      setItemLayer(svg, item);
+      svg.appendChild(path);
+      return svg as unknown as HTMLElement;
+    }
+    case "drawingHit": {
+      const hit = document.createElement("div");
+      hit.style.position = "absolute";
+      hit.style.left = `${item.x}px`;
+      hit.style.top = `${item.y}px`;
+      hit.style.width = `${item.width}px`;
+      hit.style.height = `${item.height}px`;
+      // A fill hit sits at the shape's own z-layer, UNDER its text spans (which
+      // are emitted later, so they win equal-z hit-testing over their glyphs);
+      // a standalone drawing hit floats above everything.
+      hit.style.cursor = "move";
+      hit.style.zIndex = item.behind ? "-1" : item.z !== undefined ? String(item.z) : item.belowText ? "1" : "6";
+      if (item.rotate) {
+        hit.style.transform = `rotate(${item.rotate.deg}deg)`;
+        hit.style.transformOrigin = `${item.rotate.ox}px ${item.rotate.oy}px`;
+      }
+      hit.dataset.dxwDrawing = "1";
+      if (item.ink) hit.dataset.dxwInk = "1";
+      if (item.smartArt) hit.dataset.dxwSmartArt = "1";
+      for (const node of item.smartArtNodes ?? []) {
+        const nodeHit = document.createElement("div");
+        nodeHit.dataset.dxwSmartArtNode = String(node.index);
+        nodeHit.style.cssText =
+          `position:absolute;left:${node.x}px;top:${node.y}px;width:${node.width}px;height:${node.height}px;cursor:move;`;
+        hit.appendChild(nodeHit);
+      }
+      if (item.width < 12 || item.height < 12) {
+        const target = document.createElement("div");
+        const targetWidth = Math.max(item.width, 12);
+        const targetHeight = Math.max(item.height, 12);
+        target.style.cssText =
+          `position:absolute;left:${-(targetWidth - item.width) / 2}px;top:${-(targetHeight - item.height) / 2}px;` +
+          `width:${targetWidth}px;height:${targetHeight}px;cursor:move;`;
+        hit.appendChild(target);
+      }
+      return hit;
+    }
+    case "edge": {
+      const el = renderEdge(item.x1, item.y1, item.x2, item.y2, item.border, item.rotate);
+      setItemLayer(el, item);
+      return el;
+    }
+    case "chart":
+      return renderChart(item);
+    case "image": {
+      const bytes = doc.media(item.part);
+      if (!bytes) return null;
+      const ext = item.part.slice(item.part.lastIndexOf(".") + 1).toLowerCase();
+      const img = document.createElement("img");
+      let splashOffset = false;
+      // TIFF is not a web-renderable format; decode it to canvas pixels and
+      // hand the <img> a PNG data URL so scientific TIFF figures (SEM images,
+      // charts pasted from lab tools) aren't a broken box.
+      let decoded: string | null = null;
+      if (ext === "tiff" || ext === "tif") {
+        const tiffCached = docDerivedSrc(doc, `tiff:${item.part}`);
+        if (tiffCached) { decoded = tiffCached; } else {
+        const dec = decodeTiff(bytes);
+        if (dec) {
+          const canvas = document.createElement("canvas");
+          canvas.width = dec.width;
+          canvas.height = dec.height;
+          const cx = canvas.getContext("2d");
+          if (cx) {
+            const imgData = cx.createImageData(dec.width, dec.height);
+            imgData.data.set(dec.rgba);
+            cx.putImageData(imgData, 0, 0);
+            decoded = canvas.toDataURL("image/png");
+            setDocDerivedSrc(doc, `tiff:${item.part}`, decoded);
+          }
+          }
+        }
+      } else if (ext === "wmf") {
+        const wmfKey = `wmf:${item.part}:${Math.round(item.width)}x${Math.round(item.height)}`;
+        decoded = docDerivedSrc(doc, wmfKey) ?? renderWmf(bytes, item.width, item.height);
+        if (decoded) setDocDerivedSrc(doc, wmfKey, decoded);
+      } else if (ext === "emf") {
+        const emfKey = `emf:${item.part}`;
+        const cachedEmf = docDerivedSrc(doc, emfKey);
+        if (cachedEmf) {
+          decoded = cachedEmf;
+        } else {
+          const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+          void convertEmfToDataUrl(buf).then((url) => {
+            if (url) {
+              setDocDerivedSrc(doc, emfKey, url);
+              img.src = url;
+            }
+          });
+        }
+      }
+      if (decoded) {
+        img.src = decoded;
+      } else {
+        const mime = MIME_BY_EXT[ext] ?? "application/octet-stream";
+        // Word's PDF export embeds raster streams as raw DeviceRGB samples -
+        // the source's embedded ICC profile / gamma is NOT applied (athabasca's
+        // chart JPEG renders its literal pixel values in the reference PDF,
+        // while Chrome color-manages them ~20 luminance lighter). Strip the
+        // profile chunks so the browser shows the same raw values Word prints.
+        const url = docMediaUrl(doc, item.part, () => {
+          const display = stripColorProfile(bytes, ext);
+          const buf = display.buffer.slice(display.byteOffset, display.byteOffset + display.byteLength) as ArrayBuffer;
+          const blob = new Blob([buf], { type: mime });
+          return URL.createObjectURL(blob);
+        });
+        img.src = url;
+        // At exactly 2x device scale (CSS size == natural size on a 2x
+        // display) pre-upscale with pdftoppm/Splash's kernel instead of
+        // Chrome's: Splash keeps every other device row/column a PURE copy of
+        // the source row (out[2k] = s[k], out[2k+1] = avg(s[k], s[k+1])) with
+        // the origin FLOORED to a device pixel, while Chrome's half-texel
+        // bilinear blurs every row 25/75 and lands ~1.5 device px lower.
+        // Verified against wild-athabasca p23's bar chart: the reference
+        // gradient rows reproduce exactly (196 -> 187.5 -> 179...). Without
+        // this, the periodic bars register one bar off.
+        const cropped = item.crop && (item.crop.l || item.crop.t || item.crop.r || item.crop.b);
+        if (
+          !cropped &&
+          !item.rotation &&
+          typeof window !== "undefined" &&
+          (window.devicePixelRatio || 1) === 2
+        ) {
+          const upKey = `up2x:${item.part}:${Math.round(item.width)}x${Math.round(item.height)}`;
+          const cachedUp = docDerivedSrc(doc, upKey);
+          if (cachedUp) {
+            img.src = cachedUp;
+            splashOffset = true;
+          } else {
+          const probe = new Image();
+          probe.onload = () => {
+            const nw = probe.naturalWidth;
+            const nh = probe.naturalHeight;
+            if (Math.abs(item.width - nw) > 0.01 || Math.abs(item.height - nh) > 0.01) return;
+            try {
+              const srcCv = document.createElement("canvas");
+              srcCv.width = nw;
+              srcCv.height = nh;
+              const sctx = srcCv.getContext("2d", { willReadFrequently: true });
+              if (!sctx) return;
+              sctx.drawImage(probe, 0, 0);
+              const s = sctx.getImageData(0, 0, nw, nh).data;
+              const ow = nw * 2;
+              const oh = nh * 2;
+              const outCv = document.createElement("canvas");
+              outCv.width = ow;
+              outCv.height = oh;
+              const octx = outCv.getContext("2d");
+              if (!octx) return;
+              const out = octx.createImageData(ow, oh);
+              const d = out.data;
+              for (let y = 0; y < oh; y++) {
+                const k = y >> 1;
+                const k2 = y & 1 ? Math.min(k + 1, nh - 1) : k;
+                for (let x = 0; x < ow; x++) {
+                  const j = x >> 1;
+                  const j2 = x & 1 ? Math.min(j + 1, nw - 1) : j;
+                  const o = (y * ow + x) * 4;
+                  const p00 = (k * nw + j) * 4;
+                  const p01 = (k * nw + j2) * 4;
+                  const p10 = (k2 * nw + j) * 4;
+                  const p11 = (k2 * nw + j2) * 4;
+                  for (let ch = 0; ch < 4; ch++) {
+                    d[o + ch] = (s[p00 + ch] + s[p01 + ch] + s[p10 + ch] + s[p11 + ch] + 2) >> 2;
+                  }
+                }
+              }
+              octx.putImageData(out, 0, 0);
+              const upsrc = outCv.toDataURL("image/png");
+              setDocDerivedSrc(doc, upKey, upsrc);
+              img.src = upsrc;
+              // Splash floors the image origin to the device grid; our layout
+              // lands half a device px lower. Shift the PURE rows onto
+              // poppler's.
+              node.style.top = `${item.y - 0.5}px`;
+              node.style.left = `${item.x - 0.5}px`;
+            } catch {
+              // Canvas unavailable (or tainted): keep the plain <img>.
+            }
+          };
+          probe.src = url;
+          }
+        }
+      }
+      if (item.washout && img.src) {
+        const woKey = `washout:${item.part}`;
+        const woCached = docDerivedSrc(doc, woKey);
+        if (woCached) {
+          img.src = woCached;
+        } else {
+        // Picture-watermark washout (VML v:imagedata gain/blacklevel): a
+        // per-channel linear recolor. Measured against the Word PDF of
+        // probe2-picture-watermark (gain=19661f=0.3, blacklevel=22938f=0.35):
+        // source 32 -> 215, 74 -> 227, 135 -> 246, 210 -> 255 (clamped), i.e.
+        // slope = gain and intercept = blacklevel*(1+gain) + (1-gain)/2
+        // (0.805*255 = 205.4). CSS filters can't add a flat intercept, so
+        // bake the recolor into the pixels via canvas.
+        const { gain, blacklevel } = item.washout;
+        const lift = 255 * (blacklevel * (1 + gain) + (1 - gain) / 2);
+        const probe = new Image();
+        probe.onload = () => {
+          try {
+            const cv = document.createElement("canvas");
+            cv.width = probe.naturalWidth;
+            cv.height = probe.naturalHeight;
+            const cx = cv.getContext("2d", { willReadFrequently: true });
+            if (!cx) return;
+            cx.drawImage(probe, 0, 0);
+            const data = cx.getImageData(0, 0, cv.width, cv.height);
+            const d = data.data;
+            for (let i = 0; i < d.length; i += 4) {
+              d[i] = Math.min(255, Math.round(d[i] * gain + lift));
+              d[i + 1] = Math.min(255, Math.round(d[i + 1] * gain + lift));
+              d[i + 2] = Math.min(255, Math.round(d[i + 2] * gain + lift));
+            }
+            cx.putImageData(data, 0, 0);
+            const woSrc = cv.toDataURL("image/png");
+              setDocDerivedSrc(doc, woKey, woSrc);
+              img.src = woSrc;
+          } catch {
+            // Canvas unavailable/tainted: keep the unwashed image.
+          }
+        };
+        probe.src = img.src;
+      
+        }
+      }
+      img.style.position = "absolute";
+      let node: HTMLElement = img;
+      const c = item.crop;
+      if (c && (c.l || c.t || c.r || c.b)) {
+        // srcRect crop: clip a scaled-up bitmap inside a fixed viewport.
+        const viewport = document.createElement("div");
+        viewport.style.position = "absolute";
+        viewport.style.overflow = "hidden";
+        const sw = Math.max(1 - c.l - c.r, 0.01);
+        const sh = Math.max(1 - c.t - c.b, 0.01);
+        img.style.width = `${item.width / sw}px`;
+        img.style.height = `${item.height / sh}px`;
+        img.style.left = `${(-item.width / sw) * c.l}px`;
+        img.style.top = `${(-item.height / sh) * c.t}px`;
+        viewport.appendChild(img);
+        node = viewport;
+      } else {
+        img.style.width = `${item.width}px`;
+        img.style.height = `${item.height}px`;
+      }
+      if (item.model3D && interactive) {
+        const modelBytes = doc.media(item.model3D.part);
+        if (modelBytes) {
+          const modelUrl = docMediaUrl(doc, item.model3D.part, () => {
+            const buffer = modelBytes.buffer.slice(
+              modelBytes.byteOffset,
+              modelBytes.byteOffset + modelBytes.byteLength,
+            ) as ArrayBuffer;
+            return URL.createObjectURL(new Blob([buffer], { type: "model/gltf-binary" }));
+          });
+          const frame = document.createElement("div");
+          frame.appendChild(node);
+          const viewer = document.createElement("model-viewer");
+          viewer.dataset.dxwModel3dViewer = "1";
+          viewer.setAttribute("src", modelUrl);
+          viewer.setAttribute("poster", img.src);
+          viewer.setAttribute("alt", "3D model");
+          viewer.setAttribute("loading", "eager");
+          viewer.setAttribute("interaction-prompt", "none");
+          viewer.style.cssText =
+            "position:absolute;inset:0;width:100%;height:100%;background:transparent;cursor:grab;touch-action:none;";
+          let rotation = { x: 0, y: 0, z: 0, ...item.model3D.rotation };
+          const orient = (): void => {
+            // model-viewer expects roll(Z), pitch(X), yaw(Y); Office stores X/Y/Z.
+            viewer.setAttribute("orientation", `${rotation.z}deg ${rotation.x}deg ${rotation.y}deg`);
+          };
+          orient();
+          let pointerId: number | null = null;
+          let startX = 0;
+          let startY = 0;
+          let startRotation = rotation;
+          let moved = false;
+          viewer.addEventListener("pointerdown", (event) => {
+            if (event.button !== 0) return;
+            event.preventDefault();
+            event.stopPropagation();
+            pointerId = event.pointerId;
+            startX = event.clientX;
+            startY = event.clientY;
+            startRotation = rotation;
+            moved = false;
+            viewer.setPointerCapture(event.pointerId);
+            viewer.style.cursor = "grabbing";
+          });
+          viewer.addEventListener("pointermove", (event) => {
+            if (pointerId !== event.pointerId) return;
+            const dx = event.clientX - startX;
+            const dy = event.clientY - startY;
+            if (!moved && Math.hypot(dx, dy) < 2) return;
+            moved = true;
+            rotation = {
+              x: startRotation.x + dy * 0.5,
+              y: startRotation.y + dx * 0.5,
+              z: startRotation.z,
+            };
+            orient();
+          });
+          const finish = (event: PointerEvent, commit: boolean): void => {
+            if (pointerId !== event.pointerId) return;
+            if (viewer.hasPointerCapture(event.pointerId)) viewer.releasePointerCapture(event.pointerId);
+            pointerId = null;
+            viewer.style.cursor = "grab";
+            if (!moved) return;
+            if (!commit) {
+              rotation = startRotation;
+              orient();
+              return;
+            }
+            viewer.dispatchEvent(new CustomEvent("dxw-model3d-rotate", {
+              bubbles: true,
+              detail: rotation,
+            }));
+          };
+          viewer.addEventListener("pointerup", (event) => finish(event, true));
+          viewer.addEventListener("pointercancel", (event) => finish(event, false));
+          frame.appendChild(viewer);
+          node = frame;
+        }
+      }
+      node.style.position = "absolute";
+      node.style.left = `${item.x}px`;
+      node.style.top = `${item.y}px`;
+      node.style.width = `${item.width}px`;
+      node.style.height = `${item.height}px`;
+      if (splashOffset) {
+        // Cached 2x Splash upscale: apply the same half-device-px registration
+        // the probe path sets on first render.
+        node.style.left = `${item.x - 0.5}px`;
+        node.style.top = `${item.y - 0.5}px`;
+      }
+      if (item.rotate) {
+        node.style.transform = `rotate(${item.rotate.deg}deg)`;
+        node.style.transformOrigin = `${item.rotate.ox}px ${item.rotate.oy}px`;
+      } else if (item.rotation) node.style.transform = `rotate(${item.rotation}deg)`;
+      // a:ln picture outline: Word paints the line just OUTSIDE the image box
+      // (the rule bbox sits ~half its width beyond the image edge). `outline`
+      // draws outside the border edge without shifting the image or its layout.
+      if (item.border) node.style.outline = `${item.border.width}px solid ${item.border.color}`;
+      // behindDoc: under the text layer (the surface isolates stacking so a
+      // negative z-index stays above the page background). "In front of
+      // text" (wrapNone, not behind): above the text layer — anchored image
+      // items emit before their paragraph's spans, so without a z-index the
+      // text paints over the image and steals its clicks/drags.
+      setItemLayer(node, item, 2);
+      node.dataset.dxwImageFormat = ext;
+      if (item.model3D) node.dataset.dxwModel3d = "1";
+      if (item.webVideo) {
+        node.dataset.dxwWebVideo = "1";
+        node.addEventListener("dblclick", () => {
+          window.open(item.webVideo!.url, "_blank", "noopener,noreferrer");
+        });
+      }
+      if (item.embeddedObject) {
+        node.dataset.dxwEmbeddedObject = "1";
+        node.title = `Double-click to open ${item.embeddedObject.filename}`;
+        node.addEventListener("dblclick", () => {
+          const objectBytes = doc.media(item.embeddedObject!.part);
+          if (!objectBytes) return;
+          const embedded = item.embeddedObject!.progId === "Word.Document.12"
+            ? { filename: item.embeddedObject!.filename, data: objectBytes }
+            : extractOlePackage(objectBytes);
+          if (!embedded) return;
+          const buffer = embedded.data.buffer.slice(
+            embedded.data.byteOffset,
+            embedded.data.byteOffset + embedded.data.byteLength,
+          ) as ArrayBuffer;
+          const url = URL.createObjectURL(new Blob([buffer]));
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = embedded.filename;
+          link.click();
+          URL.revokeObjectURL(url);
+        });
+      }
+      return node;
+    }
+    case "text":
+      return renderText(item, interactive);
+    case "wordart":
+      return renderWordArt(item);
+    case "warptext":
+      return renderWarpText(item);
+    case "grip":
+      return null; // handled by renderPage when interactive
+  }
+}
+
+/** WordArt / watermark: fit the text to fill the box (measured via canvas),
+ * then rotate the box about its center. Approximates VML v:textpath stretch. */
+function renderWordArt(item: WordArtItem): HTMLElement {
+  const box = document.createElement("div");
+  box.style.position = "absolute";
+  box.style.left = `${item.x}px`;
+  box.style.top = `${item.y}px`;
+  box.style.width = `${item.width}px`;
+  box.style.height = `${item.height}px`;
+  box.style.transform = `rotate(${item.rotation}deg)`;
+  box.style.transformOrigin = "50% 50%";
+  box.style.overflow = "visible";
+  if (item.behind) box.style.zIndex = "-1";
+
+  const span = document.createElement("div");
+  span.textContent = item.text;
+  span.style.position = "absolute";
+  span.style.whiteSpace = "nowrap";
+  span.style.color = item.fill;
+  span.style.opacity = String(item.opacity);
+  const weight = item.bold ? "bold " : "";
+  const style = item.italic ? "italic " : "";
+  if (item.noFit) {
+    // With a missing text-guide coordinate, Word collapses the WordArt's
+    // horizontal glyph outlines onto a thin vertical stroke while retaining
+    // their fitted height. The containing box still supplies the authored
+    // rotation, so a -40deg watermark becomes the faint +50deg mark seen in
+    // Word. The standard _x0000_t136 guide places that collapsed band at these
+    // proportions of the shape box.
+    const stroke = document.createElement("div");
+    stroke.style.position = "absolute";
+    stroke.style.left = `${item.width * 0.0603}px`;
+    stroke.style.top = `${item.height * -0.079}px`;
+    stroke.style.width = "0.5px";
+    stroke.style.height = `${item.height * 0.651}px`;
+    stroke.style.background = item.fill;
+    stroke.style.opacity = String(item.opacity);
+    box.appendChild(stroke);
+    return box;
+  }
+  // Word's VML textpath stretches the glyph INK to the shape box: side
+  // bearings vanish (the 'C' ink starts at the box's left edge) and the cap
+  // band fills most of the height. Fit by measured ink extents
+  // (actualBoundingBox*), not advance width — fitting advances leaves the
+  // band ~2% short and offset up-right along the rotation (parity2-watermark
+  // p4: the Word PDF's watermark ink is 555x536 CSS px, advance-fitting
+  // painted 545x526 shifted +8px).
+  const fontPx = item.height * 0.92;
+  let perPx = item.text.length * 0.5; // natural ink width per font px (estimate)
+  let inkLeftPer = 0; // ink start left of the pen origin, per font px
+  try {
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.font = `${style}${weight}100px "${item.fontFamily}", sans-serif`;
+      const m = ctx.measureText(item.text);
+      const inkL = m.actualBoundingBoxLeft !== undefined ? -m.actualBoundingBoxLeft : 0;
+      const inkR = m.actualBoundingBoxRight ?? m.width;
+      if (inkR - inkL > 0) {
+        perPx = (inkR - inkL) / 100;
+        inkLeftPer = inkL / 100;
+      } else if (m.width > 0) {
+        perPx = m.width / 100;
+      }
+    }
+  } catch {
+    /* canvas unavailable (SSR): keep the estimate */
+  }
+  span.style.font = `${style}${weight}${fontPx}px "${item.fontFamily}", sans-serif`;
+  span.style.lineHeight = `${item.height}px`;
+  const scaleX = item.width / (fontPx * perPx);
+  // Calibrated against the parity2-watermark Word PDF (vector ink bbox
+  // 555x536 CSS px): the ink band starts a hair left of the box edge and
+  // sits well above the box's vertical center.
+  span.style.left = `${(-inkLeftPer * fontPx * scaleX - item.height * 0.015).toFixed(2)}px`;
+  span.style.top = `-${(item.height * 0.071).toFixed(2)}px`;
+  span.style.transformOrigin = "0 0";
+  span.style.transform = `scaleX(${scaleX})`;
+  box.appendChild(span);
+  return box;
+}
+
+let warpPathSeq = 0;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+interface WarpGeo {
+  d: string;
+  /** Fixed font px, or 0 to derive it (see `natural`/`pour`). */
+  fontPx: number;
+  pathLen: number;
+  /** Where along the path the text starts, 0..1. */
+  startFrac: number;
+  /** Anchor the text at the path start ("start") or its midpoint ("middle"). */
+  anchor: "start" | "middle";
+  /** Stretch the text to span the whole baseline (fills the box width). */
+  fill: boolean;
+  /** Ride the text at its natural run font size instead of a box-derived one
+   * (textArchUp: Word keeps the glyphs small and only bows the baseline). */
+  natural?: boolean;
+  /** Size the glyphs so the natural-spaced string wraps most of the circle. */
+  pour?: boolean;
+}
+
+/** DrawingML a:prstTxWarp baseline geometry in the shape's `W x H` box.
+ * Calibrated against Word's probe3-wordart-warps PDF: arch keeps small
+ * top-centred text on a shallow bow; wave/chevron scale the text to fill the
+ * box; circle-pour wraps the string clockwise from the top of a circle. */
+function warpBaseline(warp: string, W: number, H: number): WarpGeo {
+  const mx = W * 0.02;
+  const bw = W - 2 * mx;
+  switch (warp) {
+    case "textArchUp":
+    case "textArchUpPour": {
+      // Word rides "ARCH UP" at its run size, centred, near the top, on a very
+      // shallow ∩ (text ink measured at x∈[0.34,0.64]·W, y∈[0.01,0.13]·H).
+      const yEnd = H * 0.16;
+      const yApex = H * 0.09;
+      const cy = 2 * yApex - yEnd;
+      const d = `M ${W * 0.12} ${yEnd} Q ${W / 2} ${cy} ${W * 0.88} ${yEnd}`;
+      return { d, fontPx: 0, pathLen: (bw + 2 * Math.hypot(bw * 0.38, yEnd - cy)) / 2, startFrac: 0.5, anchor: "middle", fill: false, natural: true };
+    }
+    case "textArchDown":
+    case "textArchDownPour": {
+      const yTop = H * 0.84;
+      const yApex = H * 0.91;
+      const cy = 2 * yApex - yTop;
+      const d = `M ${W * 0.12} ${yTop} Q ${W / 2} ${cy} ${W * 0.88} ${yTop}`;
+      return { d, fontPx: 0, pathLen: (bw + 2 * Math.hypot(bw * 0.38, cy - yTop)) / 2, startFrac: 0.5, anchor: "middle", fill: false, natural: true };
+    }
+    case "textWave1":
+    case "textWave2": {
+      // Word's WAVE ONE fills the box (ink ~93%×90%, centred). One symmetric
+      // sine period centred on the mid-line: crest left, trough right, big
+      // amplitude so the large glyphs sweep from near the top to near the
+      // bottom (measured centroid 0.28·H crest → 0.76·H trough).
+      const fontPx = H * 0.78;
+      const d =
+        `M ${mx} ${H * 0.5} ` +
+        `C ${W * 0.16} ${H * 0.33} ${W * 0.34} ${H * 0.33} ${W * 0.5} ${H * 0.5} ` +
+        `C ${W * 0.66} ${H * 0.67} ${W * 0.84} ${H * 0.67} ${W - mx} ${H * 0.5}`;
+      return { d, fontPx, pathLen: bw * 1.06, startFrac: 0, anchor: "start", fill: true };
+    }
+    case "textChevron": {
+      // Word's CHEVRON is a symmetric downward valley (∨) filling the box, its
+      // apex ROUNDED — a quadratic, not two straight legs, so no glyph straddles
+      // a sharp vertex (the stray-letter artifact). Ends high, middle low.
+      const fontPx = H * 0.78;
+      const yEnds = H * 0.26;
+      const yCtrl = H * 1.18; // quadratic control → midpoint baseline ≈ 0.72·H
+      const d = `M ${mx} ${yEnds} Q ${W / 2} ${yCtrl} ${W - mx} ${yEnds}`;
+      const legs = 2 * Math.hypot(bw / 2, (yEnds + yCtrl) / 2 - yEnds);
+      return { d, fontPx, pathLen: (bw + legs) / 2, startFrac: 0, anchor: "start", fill: true };
+    }
+    case "textChevronInverted": {
+      const fontPx = H * 0.46;
+      const yBot = H * 0.66;
+      const yTop = H * 0.34;
+      const d = `M ${mx} ${yBot} L ${W / 2} ${yTop} L ${W - mx} ${yBot}`;
+      return { d, fontPx, pathLen: 2 * Math.hypot(bw / 2, yBot - yTop), startFrac: 0, anchor: "start", fill: true };
+    }
+    case "textCircle":
+    case "textCirclePour":
+    case "textButton":
+    case "textButtonPour":
+    default: {
+      // Text poured clockwise around a circle inscribed in the box. The
+      // baseline radius leaves room for the OUTWARD-pointing glyphs so the ring
+      // stays inside the box (Word's is a neat centred ring, not an overflowing
+      // one). The path STARTS at ~10 o'clock (−60° from top) so the string's
+      // first word rides centred across the top arc.
+      const r = Math.min(W, H) * 0.3;
+      const cx = W / 2;
+      const cy = H / 2;
+      const a = (-90 * Math.PI) / 180;
+      const sx = cx + r * Math.sin(a);
+      const sy = cy - r * Math.cos(a);
+      const d = `M ${sx.toFixed(2)} ${sy.toFixed(2)} A ${r} ${r} 0 1 1 ${(sx - 0.01).toFixed(2)} ${sy.toFixed(2)} Z`;
+      return { d, fontPx: 0, pathLen: 2 * Math.PI * r, startFrac: 0, anchor: "start", fill: false, pour: true };
+    }
+  }
+}
+
+/** a:prstTxWarp WordArt: ride the shape's text on the preset envelope via an
+ * SVG textPath, filling the box (arch/wave/chevron) or pouring around a circle. */
+function renderWarpText(item: WarpTextItem): HTMLElement {
+  const W = item.width;
+  const H = item.height;
+  const svg = document.createElementNS(SVG_NS, "svg") as unknown as HTMLElement;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.style.position = "absolute";
+  svg.style.left = `${item.x}px`;
+  svg.style.top = `${item.y}px`;
+  svg.style.width = `${W}px`;
+  svg.style.height = `${H}px`;
+  svg.style.overflow = "visible";
+  if (item.rotate) {
+    svg.style.transform = `rotate(${item.rotate.deg}deg)`;
+    svg.style.transformOrigin = `${item.rotate.ox}px ${item.rotate.oy}px`;
+  }
+  // The warp text is decorative (not editable); let clicks fall through to the
+  // shape's fill hit target beneath so the fill still selects the shape.
+  svg.style.pointerEvents = "none";
+  setItemLayer(svg, item);
+
+  const geo = warpBaseline(item.warp, W, H);
+  const weight = item.bold ? "bold" : "normal";
+  const style = item.italic ? "italic" : "normal";
+  const family = /^calibri(?: light)?$/i.test(item.fontFamily)
+    ? `"${item.fontFamily}", "Carlito", sans-serif`
+    : `"${item.fontFamily}", sans-serif`;
+
+  if (item.warp === "textWave1" || item.warp === "textWave2" || item.warp === "textChevron") {
+    // Wave and chevron presets bend the text envelope while keeping each
+    // glyph's vertical axis upright. SVG textPath rotates glyphs along the
+    // tangent, which produces ordinary arched text instead of WordArt.
+    const fontPx = H * 0.98;
+    let widths = [...item.text].map((ch) => (ch === " " ? fontPx * 0.25 : fontPx * 0.6));
+    try {
+      const ctx = document.createElement("canvas").getContext("2d");
+      if (ctx) {
+        ctx.font = `${style} ${weight} ${fontPx}px ${family}`;
+        widths = [...item.text].map((ch) => ctx.measureText(ch).width);
+      }
+    } catch {
+      // Keep the deterministic fallback widths above.
+    }
+    const naturalWidth = widths.reduce((sum, width) => sum + width, 0);
+    const scaleX = naturalWidth > 0 ? (W * 0.94) / naturalWidth : 1;
+    let pen = W * 0.03;
+    [...item.text].forEach((ch, index) => {
+      const advance = widths[index] * scaleX;
+      const x = pen + advance / 2;
+      pen += advance;
+      if (ch === " ") return;
+      const baseline =
+        item.warp === "textChevron"
+          ? H * (0.74 + 0.21 * Math.abs((2 * x) / W - 1))
+          : H * (0.85 + 0.1 * Math.sin(2 * Math.PI * (x / W - 0.5)));
+      const glyph = document.createElementNS(SVG_NS, "text");
+      glyph.setAttribute("x", "0");
+      glyph.setAttribute("y", "0");
+      glyph.setAttribute("fill", item.fill);
+      glyph.setAttribute("font-family", family);
+      glyph.setAttribute("font-size", `${fontPx.toFixed(2)}`);
+      glyph.setAttribute("font-weight", weight);
+      glyph.setAttribute("font-style", style);
+      glyph.setAttribute("text-anchor", "middle");
+      glyph.setAttribute("dominant-baseline", "alphabetic");
+      glyph.setAttribute(
+        "transform",
+        `translate(${x.toFixed(2)} ${baseline.toFixed(2)}) scale(${scaleX.toFixed(5)} 1)`,
+      );
+      glyph.textContent = ch;
+      svg.appendChild(glyph);
+    });
+    return svg;
+  }
+
+  if (geo.pour) {
+    // Circle-pour distributes characters around the full ring. Rendering each
+    // glyph independently preserves Word's tall, radially oriented letters;
+    // a textPath instead shrinks the font to its natural string width.
+    const chars = [...item.text];
+    const radius = Math.min(W, H) * 0.368;
+    const fontPx = Math.min(W, H) * 0.38;
+    let advances = chars.map((ch) => (ch === " " ? fontPx * 0.25 : fontPx * 0.55));
+    try {
+      const ctx = document.createElement("canvas").getContext("2d");
+      if (ctx) {
+        ctx.font = `${style} ${weight} ${fontPx}px ${family}`;
+        advances = chars.map((ch) => ctx.measureText(ch).width);
+      }
+    } catch {
+      // Keep the deterministic fallback advances above.
+    }
+    const totalAdvance = advances.reduce((sum, advance) => sum + advance, 0);
+    const firstCenter = (-76 * Math.PI) / 180;
+    const angularScale = 1.0125;
+    let along = 0;
+    chars.forEach((ch, index) => {
+      const angle =
+        firstCenter +
+        (2 * Math.PI * angularScale * (along + advances[index] / 2 - advances[0] / 2)) /
+          totalAdvance;
+      along += advances[index];
+      if (ch === " ") return;
+      const x = W / 2 + radius * Math.sin(angle);
+      const y = H / 2 - radius * Math.cos(angle);
+      const glyph = document.createElementNS(SVG_NS, "text");
+      glyph.setAttribute("x", "0");
+      glyph.setAttribute("y", "0");
+      glyph.setAttribute("fill", item.fill);
+      glyph.setAttribute("font-family", family);
+      glyph.setAttribute("font-size", `${fontPx.toFixed(2)}`);
+      glyph.setAttribute("font-weight", weight);
+      glyph.setAttribute("font-style", style);
+      glyph.setAttribute("text-anchor", "middle");
+      glyph.setAttribute("dominant-baseline", "central");
+      glyph.setAttribute(
+        "transform",
+        `translate(${x.toFixed(2)} ${y.toFixed(2)}) rotate(${((angle * 180) / Math.PI).toFixed(2)})`,
+      );
+      glyph.textContent = ch;
+      svg.appendChild(glyph);
+    });
+    return svg;
+  }
+
+  // Font size: presets that fill the box use their box-derived size; textArchUp
+  // rides the run's own size; circle-pour sizes glyphs to wrap ~82% of the
+  // circumference (Word leaves a small gap where the text meets its start).
+  let fontPx = geo.fontPx;
+  let startFrac = geo.startFrac;
+  if (geo.natural) {
+    fontPx = item.fontSize;
+  }
+
+  const id = `dxw-warp-${warpPathSeq++}`;
+  const defs = document.createElementNS(SVG_NS, "defs");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("id", id);
+  path.setAttribute("d", geo.d);
+  defs.appendChild(path);
+  svg.appendChild(defs);
+
+  const text = document.createElementNS(SVG_NS, "text");
+  text.setAttribute("fill", item.fill);
+  text.setAttribute("font-family", family);
+  text.setAttribute("font-size", `${fontPx.toFixed(2)}`);
+  text.setAttribute("font-weight", weight);
+  text.setAttribute("font-style", style);
+  text.setAttribute("dominant-baseline", "alphabetic");
+  const tp = document.createElementNS(SVG_NS, "textPath");
+  tp.setAttribute("href", `#${id}`);
+  tp.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", `#${id}`);
+  tp.setAttribute("startOffset", `${(startFrac * 100).toFixed(2)}%`);
+  if (geo.fill) {
+    // Stretch the string to span the whole baseline (Word fills the box).
+    tp.setAttribute("textLength", `${(geo.pathLen * 0.98).toFixed(2)}`);
+    tp.setAttribute("lengthAdjust", "spacingAndGlyphs");
+  }
+  tp.setAttribute("text-anchor", geo.anchor);
+  tp.textContent = item.text;
+  text.appendChild(tp);
+  svg.appendChild(text);
+  return svg;
+}
+
+function renderText(item: TextItem, interactive: boolean): HTMLElement {
+  const tag = item.href ? "a" : "span";
+  const el = document.createElement(tag) as HTMLElement;
+  el.style.position = "absolute";
+  // Footnote/endnote reference mark: tag it so a double-click can jump to the
+  // note (the mark is synthetic — no editable source — so this is the hook).
+  if (item.noteId !== undefined) el.dataset.noteRef = String(item.noteId);
+  el.style.left = `${item.x}px`;
+  // Position by line top with glyphs bottomed on the line box. Baseline-
+  // shifted runs (superscript/subscript) instead anchor the exact glyph box
+  // the engine computed: top = baseline - ascent, height = ascent + descent.
+  el.style.top = `${item.glyphTop ?? item.lineTop}px`;
+  const boxH = item.glyphBoxH ?? item.lineHeight;
+  el.style.height = `${boxH}px`;
+  if (item.mathScaleY || item.mathScaleX) {
+    // Tall delimiter / wide brace approximation: stretch the natural glyph
+    // vertically around the math axis and/or horizontally around its center
+    // (Word swaps in a taller/wider glyph variant instead).
+    const parts: string[] = [];
+    if (item.mathScaleX) parts.push(`scaleX(${item.mathScaleX})`);
+    let originY = "50%";
+    if (item.mathScaleY) {
+      const descent = boxH * cambriaMathDescentShare(); // math face hhea share (real Cambria Math or STIX)
+      originY = `${boxH - descent - (item.mathScaleAnchor ?? 0)}px`;
+      parts.push(`scaleY(${item.mathScaleY})`);
+    }
+    el.style.transform = parts.join(" ");
+    el.style.transformOrigin = `50% ${originY}`;
+  }
+  if (item.strutFont) {
+    // Small-caps reduced segment: the outer span carries the BASE font so
+    // its strut (and therefore the painted baseline) is pixel-identical to
+    // neighboring full-size spans; the inner span shrinks the glyphs and
+    // baseline-aligns to that strut. Anchoring the reduced font box with
+    // glyphTop instead would drift by Chrome-vs-engine metric rounding.
+    el.textContent = "";
+    const inner = document.createElement("span");
+    inner.textContent = item.text;
+    inner.style.fontSize = `${item.font.size}px`;
+    // Fallback-face baseline correction (Tamil Latha stands in for Word's
+    // Vijaya, whose baseline sits ~0.14em lower in the em box): shift the shrunk
+    // inner glyphs down so they land on Word's baseline, not the strut face's.
+    if (item.font.paintDY) {
+      inner.style.display = "inline-block";
+      inner.style.transform = `translateY(${item.font.paintDY}px)`;
+    }
+    el.appendChild(inner);
+    el.style.whiteSpace = "pre";
+    el.style.font = cssFont(item.strutFont);
+  } else {
+    el.textContent = item.text;
+    el.style.display = "flex";
+    el.style.alignItems = "flex-end";
+    el.style.whiteSpace = "pre";
+    el.style.font = cssFont(item.font);
+    if (item.font.paintDY) {
+      const transform = el.style.transform;
+      el.style.transform = `${transform ? `${transform} ` : ""}translateY(${item.font.paintDY}px)`;
+    }
+  }
+  if (item.rtl) {
+    // RTL run: let the browser shape (Arabic contextual forms) and order the
+    // glyphs within the span box. The engine already placed the box at its
+    // visual x; isolate keeps neighbouring spans from re-ordering it.
+    el.style.direction = "rtl";
+    el.style.unicodeBidi = "isolate";
+    el.style.justifyContent = "flex-end";
+  }
+  el.style.lineHeight = `${boxH}px`;
+  // Word (pdftoppm-rasterized PDF) matches Chrome's grayscale antialiasing;
+  // subpixel smoothing is too heavy for regular AND bold alike. Bold formerly
+  // kept Chrome's default subpixel smoothing, but that paints ~12% more dark
+  // pixels than the reference (elsevier p2 bold TNR title: page-weight error
+  // 4.83% -> 0.03% grayscale; sample p1 3.28 -> 2.96, benchmark p1 2.89 ->
+  // 2.76). Smoothing changes paint only, never glyph advances.
+  el.style.setProperty("-webkit-font-smoothing", "antialiased");
+
+  const props = item.props;
+  if (item.font.kerning) el.style.fontKerning = "normal";
+  let color = props.color && props.color !== "auto" ? props.color : "#000000";
+  el.style.color = color;
+  if (props.underline && props.underline !== "none") {
+    el.style.textDecoration = "underline";
+    if (props.underline === "double") el.style.textDecorationStyle = "double";
+    else if (props.underline === "dotted") el.style.textDecorationStyle = "dotted";
+    else if (props.underline === "dash") el.style.textDecorationStyle = "dashed";
+    else if (props.underline === "wave") el.style.textDecorationStyle = "wavy";
+  } else if (props.underline === "none" && item.href) {
+    // A hyperlink whose character style explicitly clears the underline
+    // (Word's TOC entries use a redefined "Hyperlink" style = black, u=none)
+    // must override the <a> user-agent underline. A bare link with no
+    // underline info keeps the default so auto-hyperlinks still read as links.
+    el.style.textDecoration = "none";
+  }
+  // Strikethrough rules are painted by the engine at Word's position
+  // (0.216em above baseline); CSS line-through would double-draw too high.
+  // Small caps are realized by the layout engine (per-segment uppercase +
+  // reduced font size); CSS font-variant would be a no-op on the emitted
+  // uppercase text and must not double-apply.
+  const paintLetterSpacing = props.paintLetterSpacing ?? props.letterSpacing;
+  if (paintLetterSpacing) el.style.letterSpacing = `${paintLetterSpacing}px`;
+  if (
+    props.paintLetterSpacing !== undefined &&
+    props.letterSpacing !== undefined &&
+    item.text.trim()
+  ) {
+    const paintWidth =
+      item.width - (props.letterSpacing - props.paintLetterSpacing) * item.text.length;
+    if (paintWidth > 0.1) {
+      el.style.transform = `scaleX(${item.width / paintWidth})`;
+      el.style.transformOrigin = "0 50%";
+    }
+  }
+  // w:w character scaling: the engine already scaled the advances; stretch
+  // the painted glyphs to match. Math items own their transform (scaleY).
+  if (props.textScale && props.textScale !== 1 && !item.mathScaleY) {
+    el.style.transform = `scaleX(${props.textScale})`;
+    el.style.transformOrigin = "0 50%";
+  }
+  // w:outline: hollow glyphs — Word strokes a hairline (~0.75pt) and leaves
+  // the fill empty. w:emboss/w:imprint: Word triple-draws offset copies; the
+  // visible ghost is a gray copy down-right (emboss) or up-left (imprint).
+  if (props.outline) {
+    const stroke = props.color && props.color !== "auto" ? props.color : "#000000";
+    el.style.webkitTextStroke = `1px ${stroke}`;
+    el.style.webkitTextFillColor = "transparent";
+  } else if (props.emboss) {
+    el.style.textShadow = "1px 1px 0 #a6a6a6";
+  } else if (props.imprint) {
+    el.style.textShadow = "-1px -1px 0 #a6a6a6";
+  }
+
+  if (item.mathSrc) {
+    el.dataset.dxwMath = "1";
+    el.style.cursor = "pointer";
+  }
+  if (item.href) {
+    const anchor = el as HTMLAnchorElement;
+    anchor.href = item.href;
+    anchor.target = "_blank";
+    anchor.rel = "noreferrer noopener";
+    anchor.title = item.href;
+    if (interactive) {
+      anchor.addEventListener("mouseup", (event) => {
+        if (event.metaKey || event.ctrlKey) event.stopPropagation();
+      });
+      anchor.addEventListener("click", (event) => {
+        event.preventDefault();
+        if (event.metaKey || event.ctrlKey) {
+          window.open(anchor.href, "_blank", "noopener,noreferrer");
+        }
+      });
+    }
+    if (!props.color) el.style.color = "#0563c1";
+  }
+  if (item.rotate) {
+    const prev = el.style.transform;
+    el.style.transform = `rotate(${item.rotate.deg}deg)${prev ? " " + prev : ""}`;
+    el.style.transformOrigin = `${item.rotate.ox}px ${item.rotate.oy}px`;
+  }
+  setItemLayer(el, item);
+  return el;
+}
+
+function renderEdge(x1: number, y1: number, x2: number, y2: number, border: Border, rotate?: { deg: number; ox: number; oy: number }): HTMLElement {
+  const el = document.createElement("div");
+  el.dataset.dxwEdge = "1";
+  el.style.position = "absolute";
+  if (rotate) {
+    el.style.transform = `rotate(${rotate.deg}deg)`;
+    el.style.transformOrigin = `${rotate.ox}px ${rotate.oy}px`;
+  }
+  const horizontal = Math.abs(y2 - y1) < 0.01;
+  // Snap authored border widths to whole device pixels. At the parity
+  // renderer's 2x scale Word's default 0.5pt rule is one physical pixel;
+  // using the layout engine's 1px paint floor makes it two pixels instead.
+  // For placement, keep paragraph borders
+  // with w:space on Word's fractional rectangle positions; zero-space table/page
+  // thicker rules match Word better on the device grid. Hairlines retain the
+  // row layout's fractional position: snapping every accumulated sz-4 row
+  // boundary shifts alternating rules by a full CSS pixel in long grids.
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  const ultraThin =
+    rotate === undefined &&
+    border.style === "single" &&
+    border.rawWidth !== undefined &&
+    border.rawWidth < 0.25;
+  const deviceHairline =
+    rotate === undefined &&
+    border.style === "single" &&
+    border.rawWidth !== undefined &&
+    border.rawWidth < 0.75;
+  const declaredWidth = border.rawWidth ?? border.width;
+  const w =
+    border.rawWidth !== undefined && border.rawWidth < 0.25
+      ? border.rawWidth
+      : Math.max(1 / dpr, Math.round(declaredWidth * dpr) / dpr);
+  const snap = (v: number) => Math.round(v * dpr) / dpr;
+  const place = border.space === 0 && !deviceHairline ? snap : (v: number) => v;
+  // Word's dash pattern is [3 1] x line width (read from its own PDF
+  // export) - noticeably longer than CSS `dashed`. Paint dashes/dots as a
+  // repeating gradient so the rhythm matches.
+  const dashPattern =
+    border.style === "dashed" || border.style === "dotDash" || border.style === "dotDotDash"
+      ? [3, 1]
+      : border.style === "dotted"
+        ? [1, 1]
+        : null;
+  if (!horizontal && Math.abs(x2 - x1) >= 0.01) {
+    const x = Math.min(x1, x2);
+    const y = Math.min(y1, y2);
+    const stroke = document.createElement("div");
+    const strokeHeight = border.style === "double" ? w * 3 : w;
+    stroke.style.position = "absolute";
+    stroke.style.left = `${x1 - x}px`;
+    stroke.style.top = `${y1 - y - strokeHeight / 2}px`;
+    stroke.style.width = `${Math.hypot(x2 - x1, y2 - y1)}px`;
+    stroke.style.height = `${strokeHeight}px`;
+    stroke.style.transform = `rotate(${Math.atan2(y2 - y1, x2 - x1)}rad)`;
+    stroke.style.transformOrigin = "0 50%";
+    if (border.style === "double") {
+      stroke.style.background = `linear-gradient(180deg, ${border.color} 0 ${w}px, transparent ${w}px ${w * 2}px, ${border.color} ${w * 2}px ${w * 3}px)`;
+    } else if (border.style === "thinThickSmallGap") {
+      stroke.style.background = `linear-gradient(180deg, ${border.color} 0 25%, transparent 25% 50%, ${border.color} 50% 100%)`;
+    } else if (dashPattern) {
+      const on = Math.max(dashPattern[0] * border.width, 2);
+      const period = on + Math.max(dashPattern[1] * border.width, 1);
+      stroke.style.background = `repeating-linear-gradient(90deg, ${border.color} 0 ${on}px, transparent ${on}px ${period}px)`;
+    } else if (border.style === "triple") {
+      stroke.style.height = "0";
+      stroke.style.borderTop = `${w}px double ${border.color}`;
+    } else {
+      stroke.style.background = border.color;
+    }
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+    el.style.width = `${Math.abs(x2 - x1)}px`;
+    el.style.height = `${Math.abs(y2 - y1)}px`;
+    el.appendChild(stroke);
+    return el;
+  }
+  if (horizontal) {
+    el.style.left = `${Math.min(x1, x2)}px`;
+    el.style.top = `${place(y1 - w / 2 - (ultraThin ? 0.4 : 0))}px`;
+    el.style.width = `${Math.abs(x2 - x1)}px`;
+    if (border.style === "double") {
+      el.style.height = `${w * 3}px`;
+      el.style.background = `linear-gradient(180deg, ${border.color} 0 ${w}px, transparent ${w}px ${w * 2}px, ${border.color} ${w * 2}px ${w * 3}px)`;
+    } else if (border.style === "thinThickSmallGap") {
+      el.style.height = `${w}px`;
+      el.style.background = `linear-gradient(180deg, ${border.color} 0 25%, transparent 25% 50%, ${border.color} 50% 100%)`;
+    } else if (dashPattern) {
+      const on = Math.max(dashPattern[0] * border.width, 2);
+      const period = on + Math.max(dashPattern[1] * border.width, 1);
+      el.style.height = `${w < 1 && rotate === undefined ? 1 : w}px`;
+      el.style.background = `repeating-linear-gradient(90deg, ${border.color} 0 ${on}px, transparent ${on}px ${period}px)`;
+      if (w < 1 && rotate === undefined) {
+        el.style.transform = `scaleY(${w})`;
+        el.style.transformOrigin = "0 0";
+      }
+    } else if (border.style === "triple") {
+      el.style.height = "0";
+      el.style.borderTop = `${w}px double ${border.color}`;
+    } else if (deviceHairline) {
+      // Chromium expands a fractional-height background to two device rows.
+      // A half-scaled 1px strip preserves Word's one-device-pixel rule.
+      el.style.height = "1px";
+      el.style.background = border.color;
+      el.style.transform = "scaleY(.5)";
+      el.style.transformOrigin = "0 0";
+    } else {
+      el.style.height = `${w}px`;
+      el.style.background = border.color;
+    }
+  } else {
+    el.style.left = `${place(x1 - w / 2)}px`;
+    el.style.top = `${Math.min(y1, y2)}px`;
+    el.style.height = `${Math.abs(y2 - y1)}px`;
+    if (border.style === "double") {
+      el.style.width = `${w * 3}px`;
+      el.style.background = `linear-gradient(90deg, ${border.color} 0 ${w}px, transparent ${w}px ${w * 2}px, ${border.color} ${w * 2}px ${w * 3}px)`;
+    } else if (border.style === "thinThickSmallGap") {
+      el.style.width = `${w}px`;
+      el.style.background = `linear-gradient(90deg, ${border.color} 0 25%, transparent 25% 50%, ${border.color} 50% 100%)`;
+    } else if (dashPattern) {
+      const on = Math.max(dashPattern[0] * border.width, 2);
+      const period = on + Math.max(dashPattern[1] * border.width, 1);
+      el.style.width = `${w < 1 && rotate === undefined ? 1 : w}px`;
+      el.style.background = `repeating-linear-gradient(180deg, ${border.color} 0 ${on}px, transparent ${on}px ${period}px)`;
+      if (w < 1 && rotate === undefined) {
+        el.style.transform = `scaleX(${w})`;
+        el.style.transformOrigin = "0 0";
+      }
+    } else if (border.style === "triple") {
+      el.style.width = "0";
+      el.style.borderLeft = `${w}px double ${border.color}`;
+    } else if (deviceHairline) {
+      el.style.width = "1px";
+      el.style.background = border.color;
+      el.style.transform = "scaleX(.5)";
+      el.style.transformOrigin = "0 0";
+    } else {
+      el.style.width = `${w}px`;
+      el.style.background = border.color;
+    }
+  }
+  return el;
+}

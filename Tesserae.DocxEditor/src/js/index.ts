@@ -1,435 +1,457 @@
-/*
- * Tesserae.DocxEditor — browser-global entry point (window.docxeditor).
+/**
+ * Tesserae.DocxEditor — the JS bundle entry (window.docxeditor).
  *
- * This bundles the FRAMEWORK-AGNOSTIC parts of @eigenpal/docx-editor-core into a
- * single, dependency-free* IIFE so the H5/Tesserae C# wrapper can drive a real
- * WYSIWYG DOCX editor without React or Vue.
+ * Framework-agnostic, vanilla controllers over the WordInWeb core
+ * (@wordinweb/core, MIT) — a Word-parity DOCX layout/render/edit engine.
+ * There is NO JavaScript UI framework here (no React/Vue), and no UI chrome
+ * either: only the core's *content rendering* is used. Menus, toolbars and
+ * dialogs are all supplied by the C#/Tesserae side, so the component's chrome
+ * is Tesserae end to end.
  *
- *   *No JavaScript UI framework is pulled in. The only third-party code bundled is
- *    the editor engine (ProseMirror) and pure-JS document libs (jszip, pizzip,
- *    xml-js, docxtemplater, dompurify) — none of which is a UI framework.
+ * Two controllers, mirroring the two C# components:
+ *   DocxViewerController  — parse -> layout -> paint. Read-only; the editing
+ *                           layer is never constructed.
+ *   DocxEditorController  — extends the viewer with the core's interaction
+ *                           layer, and routes every piece of chrome the core
+ *                           would otherwise draw itself (context menu, object
+ *                           toolbar, dialogs) out to the host.
  *
- * Two faces are exposed on `window.docxeditor`:
- *   1. The headless programmatic API (DocumentAgent, parseDocx, serializeDocx,
- *      content-controls, templates, …) — re-exported from core/headless.
- *   2. `DocxEditorController` — a vanilla controller that mounts a live, editable
- *      ProseMirror EditorView on a DOM element, backed by the exact same DOCX
- *      schema / conversions / commands the React & Vue editors use, so documents
- *      round-trip faithfully (open .docx → edit → save .docx).
+ * Bundled (esbuild) into a single self-contained browser-global IIFE:
+ *   assets/js/docx-editor.js  ->  window.docxeditor
+ * No runtime external dependencies, no network, no WASM.
  */
-
-import { EditorState } from 'prosemirror-state';
-import { EditorView } from 'prosemirror-view';
-import { undo, redo } from 'prosemirror-history';
-
-// Re-export the ProseMirror selection classes so hosts can build programmatic
-// selections against `controller.view` (e.g. range-format a span).
-export { TextSelection, NodeSelection, AllSelection } from 'prosemirror-state';
-
-import { singletonManager } from '../../../packages/core/src/prosemirror/schema';
 import {
-  toProseDoc,
-  createEmptyDoc,
-  fromProseDoc,
-} from '../../../packages/core/src/prosemirror/conversion';
-import {
-  createDocumentStylesPlugin,
-  createDocumentContextPlugin,
-} from '../../../packages/core/src/prosemirror/plugins';
-import { ensureParaIdsInState } from '../../../packages/core/src/prosemirror/extensions/features/ParaIdAllocatorExtension';
-import { extractSelectionState } from '../../../packages/core/src/prosemirror/selectionState';
-import * as C from '../../../packages/core/src/prosemirror/commands';
+  DocxDocument,
+  layoutDocument,
+  renderToDom,
+  createMeasurer,
+  DocxEditor,
+  EditHistory,
+  applyRunFormat,
+  summarizeSelection,
+  setParagraphStyle,
+  setParagraphAlignment,
+  setListType,
+  setLink,
+  removeLink,
+} from "../../../packages/wordinweb-core/src/index";
+import { DocxHeadless, docxBytes, blankDocxBytes } from "./headless";
 
-import { parseDocx } from '../../../packages/core/src/docx/parser';
-import { repackDocx, createDocx } from '../../../packages/core/src/docx/rezip';
-import {
-  createEmptyDocument,
-  createDocumentWithText,
-} from '../../../packages/core/src/utils/createDocument';
-import { DocumentAgent } from '../../../packages/core/src/agent/DocumentAgent';
-
-// Re-export the whole headless surface (DocumentAgent, parseDocx, serializeDocx,
-// content-controls, templates, units/colors, types-as-runtime, …).
-export * from '../../../packages/core/src/headless';
-
-/** Wrapper build version (independent of the core library version). */
-export const editorVersion = '1.0.0';
-
-// ---------------------------------------------------------------------------
-// Styles — injected once. We embed ProseMirror's tiny base stylesheets (so we
-// don't ship a separate .css resource) plus a Word-like "page on a desk" look.
-// ---------------------------------------------------------------------------
-
-const EDITOR_CSS = `
-.tss-docx-editor { box-sizing: border-box; height: 100%; width: 100%; overflow: auto; background: #f3f3f4; }
-.tss-docx-editor .ProseMirror {
-  background: #ffffff;
-  max-width: 816px;
-  margin: 24px auto;
-  padding: 72px 72px;
-  min-height: 1056px;
-  box-shadow: 0 1px 8px rgba(0,0,0,0.18);
-  outline: none;
-  color: #111;
-  font-family: 'Calibri', 'Segoe UI', Arial, sans-serif;
-  font-size: 11pt;
-  line-height: 1.4;
-  cursor: text;
-}
-.tss-docx-editor.tss-docx-editor--readonly .ProseMirror { cursor: default; }
-.tss-docx-editor .ProseMirror p { margin: 0 0 8px 0; }
-.tss-docx-editor .ProseMirror table { border-collapse: collapse; }
-.tss-docx-editor .ProseMirror td, .tss-docx-editor .ProseMirror th { border: 1px solid #bbb; padding: 4px 6px; vertical-align: top; }
-/* ProseMirror base (vendored from prosemirror-view/style/prosemirror.css) */
-.ProseMirror { position: relative; word-wrap: break-word; white-space: pre-wrap; white-space: break-spaces; -webkit-font-variant-ligatures: none; font-variant-ligatures: none; font-feature-settings: "liga" 0; }
-.ProseMirror pre { white-space: pre-wrap; }
-.ProseMirror li { position: relative; }
-.ProseMirror-hideselection *::selection { background: transparent; }
-.ProseMirror-hideselection *::-moz-selection { background: transparent; }
-.ProseMirror-hideselection { caret-color: transparent; }
-.ProseMirror [draggable][contenteditable=false] { user-select: text; }
-.ProseMirror-selectednode { outline: 2px solid #8cf; }
-li.ProseMirror-selectednode { outline: none; }
-li.ProseMirror-selectednode:after { content: ""; position: absolute; left: -32px; right: -2px; top: -2px; bottom: -2px; border: 2px solid #8cf; pointer-events: none; }
-/* ProseMirror gapcursor (vendored from prosemirror-gapcursor/style/gapcursor.css) */
-.ProseMirror-gapcursor { display: none; pointer-events: none; position: absolute; }
-.ProseMirror-gapcursor:after { content: ""; display: block; position: absolute; top: -2px; width: 20px; border-top: 1px solid black; animation: ProseMirror-cursor-blink 1.1s steps(2, start) infinite; }
-@keyframes ProseMirror-cursor-blink { to { visibility: hidden; } }
-.ProseMirror-focused .ProseMirror-gapcursor { display: block; }
-/* toolbar active-state marker toggled by the C# wrapper */
-.tss-tb-on, .tss-tb-on > * { background: #cfe3ff !important; }
-`;
-
-let stylesInjected = false;
-function injectStyles(doc: any): void {
-  if (stylesInjected) return;
-  const d = doc || (typeof document !== 'undefined' ? document : null);
-  if (!d || !d.head) return;
-  const el = d.createElement('style');
-  el.id = 'tss-docx-editor-styles';
-  el.textContent = EDITOR_CSS;
-  d.head.appendChild(el);
-  stylesInjected = true;
-}
-
-// ---------------------------------------------------------------------------
-// Controller
-// ---------------------------------------------------------------------------
-
-export interface DocxEditorControllerOptions {
-  /** Pre-parsed Document to load on mount. */
-  document?: any;
-  /** Whether editing is disabled. */
-  readOnly?: boolean;
-  /** Invoked (no args) after every transaction that changes the document. */
+export interface DocxViewerOptions {
+  zoom?: number;
+  /** Invoked after every re-paint (page count / word count may have changed). */
   onChange?: () => void;
-  /** Invoked (no args) after every transaction (selection or doc) — use to refresh toolbar state. */
+}
+
+export interface DocxEditorOptions extends DocxViewerOptions {
+  /** Invoked when the caret/selection moves, so a host toolbar can refresh. */
   onStateChange?: () => void;
+  /**
+   * Invoked instead of the core's built-in right-click menu, with viewport
+   * coordinates and whether text is selected. The host shows its own menu.
+   */
+  onContextMenu?: (x: number, y: number, hasSelection: boolean) => void;
+  /** Invoked when a drawing/image is selected (true) or deselected (false). */
+  onObjectSelection?: (selected: boolean) => void;
+  /** Host-supplied prompts, replacing the core's built-in dialogs. */
+  prompts?: HostPrompts;
 }
 
 /**
- * Drives a single live editor mounted on a host element. Construct it, then
- * call `loadBuffer` / `newDocument` to populate it, run formatting commands via
- * the convenience methods, and `save()` to get DOCX bytes back.
+ * Prompt providers the host installs so the core's object commands ask through
+ * the host's UI toolkit. Each resolves with the entered value, or null when the
+ * user cancels.
  */
-export class DocxEditorController {
-  host: any;
-  options: DocxEditorControllerOptions;
-  view: any = null;
-  baseDocument: any = null;
+export interface HostPrompts {
+  text?: (title: string, label: string, value: string) => Promise<string | null>;
+  numberPair?: (
+    title: string, firstLabel: string, secondLabel: string, first: number, second: number,
+  ) => Promise<{ first: number; second: number } | null>;
+  color?: (title: string, value: string | null, allowNone: boolean) => Promise<string | null | undefined>;
+  lineStyle?: (
+    title: string, color: string, width: number, style: string,
+  ) => Promise<{ color: string; width: number; style: string } | null>;
+}
 
-  constructor(host: any, options?: DocxEditorControllerOptions) {
+/**
+ * Read-only, page-exact DOCX surface: parse, lay out, paint. This is the whole
+ * viewer — none of the core's editing or chrome code is reachable from here.
+ */
+export class DocxViewerController {
+  protected host: HTMLElement;
+  protected container: HTMLElement;
+  protected doc: any = null;
+  protected layout: any = null;
+  protected handle: any = null;
+  protected measurer: any = createMeasurer();
+  protected zoom: number;
+
+  public onChange: (() => void) | null = null;
+
+  constructor(host: HTMLElement, options: DocxViewerOptions = {}) {
     this.host = host;
-    this.options = options || {};
-    injectStyles(host && host.ownerDocument);
-    this.baseDocument = this.options.document || null;
-    this._mount(this.baseDocument);
+    this.zoom = options.zoom ?? 1;
+    this.onChange = options.onChange ?? null;
+
+    this.container = document.createElement("div");
+    this.container.className = "docx-surface";
+    this.container.style.cssText = "width:100%;height:100%;overflow:auto;background:#f3f3f3;";
+    this.host.appendChild(this.container);
   }
 
-  // ---- lifecycle --------------------------------------------------------
+  /** Whether the interaction layer is active. Always false for a viewer. */
+  protected get interactive(): boolean { return false; }
 
-  private _createState(documentModel: any): any {
-    const styles =
-      (documentModel && documentModel.package && documentModel.package.styles) || null;
-    const pmDoc = documentModel ? toProseDoc(documentModel, { styles }) : createEmptyDoc();
-    const theme =
-      (documentModel && documentModel.package && documentModel.package.theme) || null;
-    const defaultTableStyleId =
-      (documentModel &&
-        documentModel.package &&
-        documentModel.package.settings &&
-        documentModel.package.settings.defaultTableStyle) ||
-      null;
-    const plugins = [
-      ...singletonManager.getPlugins(),
-      createDocumentStylesPlugin(styles),
-      createDocumentContextPlugin({ theme, defaultTableStyleId }),
-    ];
-    return ensureParaIdsInState(
-      EditorState.create({ doc: pmDoc, schema: singletonManager.getSchema(), plugins })
-    );
+  /** Re-layout + re-paint after a model change; returns the page count. */
+  protected rerender(dirtyBlock?: any, _scope?: string, dirtySource?: any): number {
+    const { scrollTop, scrollLeft } = this.container;
+    this.layout = layoutDocument(this.doc, {
+      measurer: this.measurer,
+      prev: this.layout ?? undefined,
+      dirtyHint: dirtyBlock,
+      dirtySource,
+    } as any);
+    this.handle = renderToDom(this.doc, this.layout, this.container, {
+      zoom: this.zoom,
+      interactive: this.interactive,
+      virtualize: true,
+    } as any, this.handle);
+    this.container.scrollTop = scrollTop;
+    this.container.scrollLeft = scrollLeft;
+    this.afterRender();
+    this.onChange?.();
+    return this.layout.pages.length;
   }
 
-  private _mount(documentModel: any): void {
-    this.host.classList.add('tss-docx-editor');
-    if (this.options.readOnly) this.host.classList.add('tss-docx-editor--readonly');
-    const state = this._createState(documentModel);
-    const self = this;
-    this.view = new EditorView(this.host, {
-      state,
-      editable: () => !self.options.readOnly,
-      dispatchTransaction(this: any, tr: any) {
-        const newState = this.state.apply(tr);
-        this.updateState(newState);
-        if (tr.docChanged && self.options.onChange) {
-          try {
-            self.options.onChange();
-          } catch (e) {
-            /* host callback errors must not break editing */
-          }
-        }
-        self._emitState();
-      },
-    });
-    this._emitState();
+  /** Hook for subclasses to re-sync their interaction layer after a paint. */
+  protected afterRender(): void { /* nothing to do for a viewer */ }
+
+  /** Called after a new document is installed; subclasses attach editing here. */
+  protected afterLoad(): void { /* nothing to do for a viewer */ }
+
+  /** Called before the current document is replaced or torn down. */
+  protected beforeUnload(): void { /* nothing to do for a viewer */ }
+
+  // ── Document I/O ────────────────────────────────────────────────────────────
+
+  /** Load a .docx (ArrayBuffer/Uint8Array) and paint it. */
+  loadBuffer(data: ArrayBuffer | Uint8Array): Promise<void> {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    this.beforeUnload();
+    this.doc = DocxDocument.load(bytes);
+    this.layout = null;
+    this.rerender();
+    this.afterLoad();
+    return Promise.resolve();
   }
 
-  private _emitState(): void {
-    if (this.options.onStateChange) {
-      try {
-        this.options.onStateChange();
-      } catch (e) {
-        /* ignore host callback errors */
-      }
-    }
-  }
-
-  /** Replace the edited document. */
-  setDocument(documentModel: any): void {
-    this.baseDocument = documentModel;
-    if (!this.view) {
-      this._mount(documentModel);
-      return;
-    }
-    this.view.updateState(this._createState(documentModel));
-    this._emitState();
-  }
-
-  /** Parse DOCX bytes and load them. Returns a promise that resolves when loaded. */
-  async loadBuffer(buffer: ArrayBuffer): Promise<boolean> {
-    const doc = await parseDocx(buffer);
-    this.setDocument(doc);
-    return true;
-  }
-
-  /** Start a fresh document, optionally seeded with a line of text. */
+  /** Start a fresh document, optionally seeded with a single line of text. */
   newDocument(text?: string): void {
-    const doc = text && text.length ? createDocumentWithText(text) : createEmptyDocument();
-    this.setDocument(doc);
+    this.beforeUnload();
+    this.doc = DocxDocument.load(text && text.length ? docxBytes(text) : blankDocxBytes());
+    this.layout = null;
+    this.rerender();
+    this.afterLoad();
   }
 
-  // ---- command execution ------------------------------------------------
-
-  private _run(command: any): boolean {
-    if (!this.view) return false;
-    const ok = command(this.view.state, this.view.dispatch, this.view);
-    this.view.focus();
-    return !!ok;
+  /** Serialize the current document back to .docx bytes. */
+  saveBytes(): Uint8Array {
+    return this.doc ? this.doc.save() : new Uint8Array();
   }
 
-  /** Run any ProseMirror Command object directly (advanced / escape hatch). */
-  exec(command: any): boolean {
-    return this._run(command);
+  /** Serialize to a Blob for download. */
+  saveBlob(): Promise<Blob> {
+    return Promise.resolve(new Blob([this.saveBytes()], {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }));
   }
 
-  toggleBold(): boolean {
-    return this._run(C.toggleBold);
-  }
-  toggleItalic(): boolean {
-    return this._run(C.toggleItalic);
-  }
-  toggleUnderline(): boolean {
-    return this._run(C.toggleUnderline);
-  }
-  toggleStrike(): boolean {
-    return this._run(C.toggleStrike);
-  }
-  toggleSuperscript(): boolean {
-    return this._run(C.toggleSuperscript);
-  }
-  toggleSubscript(): boolean {
-    return this._run(C.toggleSubscript);
-  }
+  // ── Queries ──────────────────────────────────────────────────────────────────
 
-  setAlignment(alignment: string): boolean {
-    return this._run(C.setAlignment(alignment as any));
-  }
-  setFontSize(size: number): boolean {
-    return this._run(C.setFontSize(size));
-  }
-  setFontFamily(name: string): boolean {
-    return this._run(C.setFontFamily(name));
-  }
-  setTextColor(rgbHex: string): boolean {
-    return this._run(C.setTextColor({ rgb: rgbHex }));
-  }
-  clearTextColor(): boolean {
-    return this._run(C.clearTextColor);
-  }
-  setHighlight(color: string): boolean {
-    return this._run(C.setHighlight(color));
-  }
-  clearHighlight(): boolean {
-    return this._run(C.clearHighlight);
-  }
-  setLineSpacing(value: number): boolean {
-    return this._run(C.setLineSpacing(value));
-  }
-  increaseIndent(): boolean {
-    return this._run(C.increaseIndent());
-  }
-  decreaseIndent(): boolean {
-    return this._run(C.decreaseIndent());
-  }
-
-  toggleBulletList(): boolean {
-    return this._run(C.toggleBulletList);
-  }
-  toggleNumberedList(): boolean {
-    return this._run(C.toggleNumberedList);
-  }
-
-  /** Apply a paragraph style by id (e.g. "Heading1", "Normal", "Title"). */
-  applyStyle(styleId: string): boolean {
-    return this._run(C.applyStyle(styleId));
-  }
-  clearStyle(): boolean {
-    return this._run(C.clearStyle);
-  }
-
-  insertTable(rows: number, cols: number): boolean {
-    return this._run(C.insertTable(rows, cols));
-  }
-  insertPageBreak(): boolean {
-    return this._run(C.insertPageBreak);
-  }
-
-  undo(): boolean {
-    return this._run(undo);
-  }
-  redo(): boolean {
-    return this._run(redo);
-  }
-  canUndo(): boolean {
-    return this.view ? !!undo(this.view.state) : false;
-  }
-  canRedo(): boolean {
-    return this.view ? !!redo(this.view.state) : false;
-  }
-
-  // ---- toolbar / query --------------------------------------------------
-
-  private _sel(): any {
-    return this.view ? extractSelectionState(this.view.state) : null;
-  }
-
-  isBold(): boolean {
-    const s = this._sel();
-    return !!(s && s.textFormatting && s.textFormatting.bold);
-  }
-  isItalic(): boolean {
-    const s = this._sel();
-    return !!(s && s.textFormatting && s.textFormatting.italic);
-  }
-  isUnderline(): boolean {
-    const s = this._sel();
-    return !!(s && s.textFormatting && s.textFormatting.underline);
-  }
-  isStrike(): boolean {
-    const s = this._sel();
-    return !!(s && s.textFormatting && s.textFormatting.strike);
-  }
-  getAlignment(): string {
-    const s = this._sel();
-    return (s && s.paragraphFormatting && s.paragraphFormatting.alignment) || 'left';
-  }
-  getStyleId(): string {
-    const s = this._sel();
-    return (s && s.styleId) || '';
-  }
-  getFontSize(): number {
-    const s = this._sel();
-    const v = s && s.textFormatting && s.textFormatting.fontSize;
-    return typeof v === 'number' ? v : 0;
-  }
-
-  // ---- read / export ----------------------------------------------------
-
-  private _currentDocument(): any {
-    if (!this.view) return this.baseDocument;
-    return fromProseDoc(this.view.state.doc, this.baseDocument);
-  }
-
-  /** Current document as a Document model (PM → Document). */
-  getDocument(): any {
-    return this._currentDocument();
-  }
-
-  getText(): string {
-    const doc = this._currentDocument();
-    if (!doc) return '';
-    return DocumentAgent.fromDocument(doc).getText();
-  }
+  getPageCount(): number { return this.layout ? this.layout.pages.length : 0; }
+  getText(): string { return this.container ? (this.container.innerText || "") : ""; }
   getWordCount(): number {
-    const doc = this._currentDocument();
-    if (!doc) return 0;
-    return DocumentAgent.fromDocument(doc).getWordCount();
+    const t = this.getText().trim();
+    return t.length === 0 ? 0 : t.split(/\s+/).length;
   }
 
-  /** Serialize the current document to DOCX bytes (ArrayBuffer). */
-  async save(): Promise<ArrayBuffer> {
-    const doc = this._currentDocument();
-    if (doc && doc.originalBuffer) {
-      const repacked = await repackDocx(doc);
-      doc.originalBuffer = repacked;
-      this.baseDocument = doc;
-      return repacked;
+  getZoom(): number { return this.zoom; }
+  setZoom(zoom: number): void { this.zoom = zoom; this.rerender(); }
+
+  /** Scroll the surface so that 1-based `page` is at the top. */
+  scrollToPage(page: number): void {
+    const pages = this.container.querySelectorAll(".dxw-page");
+    const el = pages[Math.max(0, Math.min(page, pages.length) - 1)] as HTMLElement | undefined;
+    if (el) this.container.scrollTop = el.offsetTop;
+  }
+
+  /** 1-based index of the page currently filling most of the viewport. */
+  getCurrentPage(): number {
+    const pages = this.container.querySelectorAll(".dxw-page");
+    const mid = this.container.scrollTop + this.container.clientHeight / 2;
+    for (let i = 0; i < pages.length; i++) {
+      const el = pages[i] as HTMLElement;
+      if (mid >= el.offsetTop && mid < el.offsetTop + el.offsetHeight) return i + 1;
     }
-    return createDocx(doc);
-  }
-
-  /** Serialize to a DOCX Blob (handy for browser downloads). */
-  async saveBlob(): Promise<Blob> {
-    const buf = await this.save();
-    return new Blob([buf], {
-      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    });
-  }
-
-  // ---- misc -------------------------------------------------------------
-
-  setReadOnly(readOnly: boolean): void {
-    this.options.readOnly = readOnly;
-    if (this.host) this.host.classList.toggle('tss-docx-editor--readonly', !!readOnly);
-    if (this.view) this.view.updateState(this.view.state); // re-evaluate editable()
-  }
-
-  focus(): void {
-    if (this.view) this.view.focus();
+    return pages.length > 0 ? 1 : 0;
   }
 
   destroy(): void {
-    if (this.view) {
-      this.view.destroy();
-      this.view = null;
-    }
+    this.beforeUnload();
+    try { this.handle?._stopVirtualizer?.(); } catch { /* noop */ }
+    if (this.container && this.container.parentNode) this.container.parentNode.removeChild(this.container);
+    this.doc = this.layout = this.handle = null;
   }
 }
 
-/** Convenience factory mirroring the headless `createAgent` style. */
-export function createEditor(
-  host: any,
-  options?: DocxEditorControllerOptions
-): DocxEditorController {
-  return new DocxEditorController(host, options);
+/**
+ * Editable surface. Adds the core's interaction layer on top of the viewer and
+ * pushes every bit of chrome the core would draw itself out to the host, so the
+ * only DOM the core owns here is the painted document plus direct-manipulation
+ * affordances (caret, selection rects, drawing handles).
+ */
+export class DocxEditorController extends DocxViewerController {
+  private editor: any = null;
+  private history: any = null;
+  private opts: DocxEditorOptions;
+
+  public onStateChange: (() => void) | null = null;
+  private selListener: (() => void) | null = null;
+  private objListener: ((e: Event) => void) | null = null;
+
+  constructor(host: HTMLElement, options: DocxEditorOptions = {}) {
+    super(host, options);
+    this.opts = options || {};
+    this.onStateChange = this.opts.onStateChange ?? null;
+
+    // The core dispatches these on `document` whenever the caret/selection or
+    // the drawing selection changes; forward them so host chrome can refresh.
+    this.selListener = () => this.onStateChange?.();
+    document.addEventListener("dxw-selection", this.selListener);
+    this.objListener = (e: Event) =>
+      this.opts.onObjectSelection?.(!!(e as CustomEvent).detail);
+    document.addEventListener("dxw-object-selection", this.objListener);
+  }
+
+  protected get interactive(): boolean { return true; }
+
+  protected afterRender(): void {
+    this.editor?.afterRender?.();
+    this.onStateChange?.();
+  }
+
+  protected afterLoad(): void { this.mountEditor(); }
+
+  protected beforeUnload(): void {
+    try { this.editor?.detach?.(); } catch { /* noop */ }
+    this.editor = null;
+  }
+
+  /** Bridges the host's prompt providers onto the core's dialog contract. */
+  private buildDialogs(): any {
+    const p = this.opts.prompts;
+    if (!p) return undefined;
+    const dialogs: any = {};
+    if (p.text) {
+      dialogs.text = (o: any) => p.text!(o.title, o.label ?? "", o.value ?? "");
+    }
+    if (p.numberPair) {
+      dialogs.numberPair = (o: any) =>
+        p.numberPair!(o.title, o.firstLabel, o.secondLabel, o.value.first, o.value.second);
+    }
+    if (p.color) {
+      dialogs.color = (o: any) => p.color!(o.title, o.value, !!o.allowNone);
+    }
+    if (p.lineStyle) {
+      dialogs.lineStyle = (o: any) =>
+        p.lineStyle!(o.title, o.color, o.width, o.style).then((r) =>
+          r ? { color: r.color, width: r.width, style: r.style as any } : null);
+    }
+    return dialogs;
+  }
+
+  private mountEditor(): void {
+    this.history = new EditHistory(this.doc);
+    const self = this;
+    this.editor = new DocxEditor({
+      doc: this.doc,
+      container: this.container,
+      getHandle: () => self.handle,
+      rerender: (dirtyBlock?: any, scope?: string, dirtySource?: any) =>
+        self.rerender(dirtyBlock, scope, dirtySource),
+      zoom: this.zoom,
+      history: this.history,
+      onFormatShortcut: (kind: "bold" | "italic" | "underline") => self.applyMark(kind),
+      onStyleShortcut: (styleId: string | null) => self.applyStyle(styleId),
+      onTextCommand: (command: string) => self.textCommand(command),
+      // Chrome the host owns instead of the core:
+      suppressContextMenu: !!this.opts.onContextMenu,
+      onContextMenuRequest: (info: any) =>
+        self.opts.onContextMenu?.(info.x, info.y, info.hasSelection),
+      suppressObjectToolbar: true,
+      dialogs: this.buildDialogs(),
+    } as any);
+    this.editor.attach?.();
+  }
+
+  // ── Selection state (for host toolbars) ─────────────────────────────────────
+
+  private segments(): any[] { return this.editor?.getSelectionSegments?.() ?? []; }
+
+  getSelectionFormat(): any {
+    const segs = this.segments();
+    return segs.length === 0 ? null : summarizeSelection(segs);
+  }
+  isBold(): boolean { return this.getSelectionFormat()?.bold === true; }
+  isItalic(): boolean { return this.getSelectionFormat()?.italic === true; }
+  isUnderline(): boolean { return this.getSelectionFormat()?.underline === true; }
+  hasSelection(): boolean { return this.segments().length > 0; }
+  hasSelectedObject(): boolean { return this.editor?.hasSelectedObject?.() ?? false; }
+
+  /** The selected drawing's kind ("image"/"shape"/"line"/…), or null. */
+  getSelectedObjectKind(): string | null {
+    return this.editor?.getSelectedObjectContext?.()?.kind ?? null;
+  }
+
+  /** Runs one of the core's selected-object commands (wrap/size/rotate/…). */
+  runObjectCommand(command: string): boolean {
+    return this.editor?.runSelectedObjectCommand?.(command) ?? false;
+  }
+
+  /** Arranges the selected object (bring to front, align, …). */
+  arrangeObject(action: string): boolean {
+    return this.editor?.arrangeSelectedObject?.(action) ?? false;
+  }
+
+  // ── Commands ────────────────────────────────────────────────────────────────
+
+  /** Mark toggle (bold/italic/underline) over the current selection. */
+  applyMark(kind: "bold" | "italic" | "underline"): void {
+    const segs = this.segments();
+    if (segs.length === 0) return;
+    const selectedAll = this.editor.isEntireDocumentSelected?.() ?? false;
+    const fmt = summarizeSelection(segs);
+    const patch =
+      kind === "bold" ? { bold: !fmt?.bold } :
+      kind === "italic" ? { italic: !fmt?.italic } :
+      { underline: !fmt?.underline };
+    this.history?.checkpoint?.();
+    const formatted = applyRunFormat(this.doc, segs, patch as any);
+    this.rerender();
+    if (selectedAll) this.editor.selectAll?.();
+    else if (formatted && formatted.length > 0) this.editor.selectRanges?.(formatted);
+  }
+
+  /** Paragraph targets: the selected paragraphs, else the caret's paragraph. */
+  private paragraphTargets(): any[] {
+    const segs = this.segments();
+    if (segs.length > 0) return segs.map((s: any) => s.t).filter(Boolean);
+    const caret = this.editor?.getCaretTarget?.();
+    return caret ? [caret.t] : [];
+  }
+
+  /** Apply a paragraph style (e.g. "Heading1", or null for Normal). */
+  applyStyle(styleId: string | null): void {
+    const targets = this.paragraphTargets();
+    if (targets.length === 0) return;
+    this.history?.checkpoint?.();
+    if (setParagraphStyle(this.doc, targets as any, styleId)) this.rerender();
+  }
+
+  /** Alignment and list commands (also the core's keyboard/menu command sink). */
+  textCommand(command: string): void {
+    const targets = this.paragraphTargets();
+    if (targets.length === 0) return;
+    if (command === "alignLeft" || command === "alignCenter" || command === "alignRight" || command === "justify") {
+      // ParagraphAlignment is "left" | "center" | "right" | "justify" — the core maps
+      // "justify" to OOXML's w:jc val="both" itself, so don't pre-translate it here.
+      const a = command === "alignLeft" ? "left"
+        : command === "alignCenter" ? "center"
+          : command === "alignRight" ? "right" : "justify";
+      this.history?.checkpoint?.();
+      if (setParagraphAlignment(this.doc, targets as any, a as any)) this.rerender();
+      return;
+    }
+    if (command === "bullet" || command === "number") {
+      this.history?.checkpoint?.();
+      if (setListType(this.doc, targets as any, command as any)) this.rerender();
+      return;
+    }
+    // "link" and "comment" need host input; they are exposed as explicit methods.
+  }
+
+  setAlignment(which: "left" | "center" | "right" | "justify"): void {
+    this.textCommand(which === "justify" ? "justify"
+      : "align" + which.charAt(0).toUpperCase() + which.slice(1));
+  }
+
+  setListType(kind: "bullet" | "number"): void { this.textCommand(kind); }
+
+  /** Turns the selection into a hyperlink, or clears it when `url` is empty. */
+  setSelectionLink(url: string): boolean {
+    const segs = this.segments();
+    if (segs.length === 0) return false;
+    this.history?.checkpoint?.();
+    let ok: boolean;
+    if (url && url.length) {
+      ok = setLink(this.doc, segs as any, url);
+    } else {
+      // removeLink works one text element at a time, so clear across the whole
+      // selection and report success if any segment carried a link.
+      ok = false;
+      for (const seg of segs) {
+        if (seg.t && removeLink(this.doc, seg.t)) ok = true;
+      }
+    }
+    if (ok) this.rerender();
+    return ok;
+  }
+
+  /** The selection's plain text (logical order), for a host-owned Copy/Cut. */
+  getSelectionText(): string { return this.editor?.selectionText?.() ?? ""; }
+
+  /** Copies the selection to the clipboard; resolves false if nothing/blocked. */
+  copySelection(): Promise<boolean> {
+    const text = this.getSelectionText();
+    if (!text || !navigator.clipboard?.writeText) return Promise.resolve(false);
+    return navigator.clipboard.writeText(text).then(() => true, () => false);
+  }
+
+  /** Copies then deletes the selection as one undoable edit. */
+  cutSelection(): Promise<boolean> {
+    const text = this.getSelectionText();
+    if (!text || !navigator.clipboard?.writeText) return Promise.resolve(false);
+    return navigator.clipboard.writeText(text).then(() => {
+      const removed = this.editor?.deleteSelection?.() ?? false;
+      if (removed) this.rerender();
+      return removed;
+    }, () => false);
+  }
+
+  /** Pastes clipboard text at the caret; resolves false if blocked/empty. */
+  pasteFromClipboard(): Promise<boolean> {
+    if (!navigator.clipboard?.readText) return Promise.resolve(false);
+    return navigator.clipboard.readText().then((text) => {
+      if (!text) return false;
+      return this.editor?.insertText?.(text) ?? false;
+    }, () => false);
+  }
+
+  selectAll(): void { this.editor?.selectAll?.(); }
+
+  undo(): void { if (this.history?.undo?.(this.doc)) this.rerender(); }
+  redo(): void { if (this.history?.redo?.(this.doc)) this.rerender(); }
+
+  destroy(): void {
+    if (this.selListener) { document.removeEventListener("dxw-selection", this.selListener); this.selListener = null; }
+    if (this.objListener) { document.removeEventListener("dxw-object-selection", this.objListener); this.objListener = null; }
+    super.destroy();
+  }
 }
+
+(globalThis as any).docxeditor = {
+  DocxViewerController,
+  DocxEditorController,
+  DocxHeadless,
+  blankDocxBytes,
+};

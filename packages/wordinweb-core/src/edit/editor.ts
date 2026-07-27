@@ -1,0 +1,6026 @@
+import { DocxDocument } from "../docx.js";
+import { Run } from "../model.js";
+import { XmlElement, attr, cloneXml, localName } from "../xml.js";
+import { checkboxStateElement, toggleCheckbox } from "../checkbox.js";
+import { DrawingBinding, ImageBinding, RenderHandle, TextBinding } from "../render/dom.js";
+import { TextItem } from "../layout/types.js";
+import { selectionToSegments } from "./selection.js";
+import { EditHistory } from "./history.js";
+import { advanceCell, moveDrawingTo, moveTableTo, resizeDrawing, resizeTableColumn, resizeTableRow } from "./tables.js";
+import { pxToTwips } from "../units.js";
+import { listTypeAt, setListLevel } from "./lists.js";
+import { insertBreakAt } from "./sections.js";
+import { isLinearSafe, linearizeMath, mathLinearOf, moveMath, parseMathLinear, setMathLinear } from "./math.js";
+import {
+  drawingFillColor,
+  drawingLineStyle,
+  drawingWordArtText,
+  insertInkAt,
+  isDrawingLine,
+  isDrawingWordArt,
+  setDrawingFill,
+  setDrawingLineStyle,
+  setDrawingWordArtText,
+  type DrawingTool,
+} from "./drawings.js";
+import { ensureParagraphAfterTerminalBlock, exactLineHeightAt, firstTextOf, insertImageAt, lastTextOf, mergeParagraphBackward, paragraphOf, siblingParagraph, topLevelBlockOf } from "./blocks.js";
+import { SelectionSegment, selectionTextLogical } from "./commands.js";
+import {
+  adjustFloatingPosition,
+  drawingRotation,
+  imageAltText,
+  isFloatingDrawing,
+  replaceImageBlip,
+  setDrawingOrder,
+  setDrawingRotation,
+  setFloatingPagePosition,
+  setFloatingPosition,
+  setImageAltText,
+  setImageWrap,
+} from "./images.js";
+import { deleteWatermark, setWordArtOpacity, setWordArtRotation, setWordArtText, wordArtOpacity, wordArtRotation, wordArtText } from "./watermark.js";
+import { requestColorDialog, requestLineStyleDialog, requestNumberPairDialog, requestTextInputDialog } from "./dialog.js";
+import type {
+  ColorDialogOptions,
+  LineStyleDialogValue,
+  NumberPairDialogOptions,
+  NumberPairDialogValue,
+  TextInputDialogOptions,
+} from "./dialog.js";
+import { setModel3DRotation, type Model3DRotation } from "./objects.js";
+import {
+  setSmartArtFill,
+  setSmartArtNodeText,
+  setSmartArtTextFormat,
+  smartArtFillColor,
+  smartArtTextFormat,
+  type SmartArtTextFormat,
+} from "./smartart.js";
+
+export type ObjectArrangeAction =
+  | "alignLeft"
+  | "alignCenter"
+  | "alignRight"
+  | "alignTop"
+  | "alignMiddle"
+  | "alignBottom"
+  | "rotateLeft"
+  | "rotateRight"
+  | "bringToFront"
+  | "sendToBack";
+
+export type SelectedObjectKind = "shape" | "line" | "smartArt" | "chart" | "image" | "model3d";
+
+export type SelectedObjectCommand =
+  | "altText"
+  | "editText"
+  | "fill"
+  | "outline"
+  | "lineStyle"
+  | "rotate"
+  | "size"
+  | "position"
+  | "wrapInline"
+  | "wrapSquare"
+  | "wrapTopAndBottom"
+  | "wrapFront"
+  | "wrapBehind"
+  | "bringForward"
+  | "sendBackward"
+  | "reset3d"
+  | "delete";
+import { graphemeStep } from "./grapheme.js";
+import { invalidateParagraphSignature } from "../layout/inline.js";
+import { resolveParagraphStyleChain } from "../parse/styles.js";
+import {
+  clipboardBlocksHtml,
+  htmlClipboardBlocks,
+  selectionClipboardBlocks,
+} from "./clipboard.js";
+import {
+  insertSuggestedText,
+  deleteSuggestedRange,
+  markParagraphGlyph,
+  paragraphGlyphRevision,
+  revisionForText,
+  acceptRevision,
+  rejectRevision,
+  collectRevisions,
+  acceptAllRevisions,
+  rejectAllRevisions,
+  RevisionMeta,
+  RevisionRef,
+} from "./suggest.js";
+
+function drawingCursor(kind: "pen" | "highlighter" | "eraser" | "lasso"): string {
+  const svg = {
+    pen: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M3 17l3-1 10-10-2-2L4 14z" fill="white" stroke="black"/><path d="M12.5 5.5l2 2" stroke="black"/></svg>',
+    highlighter: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><path d="M3 17l5 2 11-11-5-5z" fill="#F9D949" stroke="#6b5b00"/><path d="M2 20h14" stroke="#F9D949" stroke-width="3"/></svg>',
+    eraser: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><path d="M4 14l8-9 6 6-6 7H7z" fill="#f5b7c7" stroke="#4b5563"/><path d="M10 18h9" stroke="#4b5563"/></svg>',
+    lasso: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><ellipse cx="10" cy="9" rx="7" ry="5" fill="none" stroke="#1a73e8" stroke-dasharray="2 2"/><path d="M14 13c1 4 4 4 5 2" fill="none" stroke="#1a73e8"/></svg>',
+  }[kind];
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 2 18, crosshair`;
+}
+
+function ensureDrawingCursorStyle(): void {
+  if (document.getElementById("dxw-drawing-cursor-style")) return;
+  const style = document.createElement("style");
+  style.id = "dxw-drawing-cursor-style";
+  style.textContent = '[data-dxw-drawing-tool] .dxw-page, [data-dxw-drawing-tool] .dxw-page * { cursor: var(--dxw-drawing-cursor) !important; }';
+  document.head.appendChild(style);
+}
+
+/**
+ * Interactive text editing: caret placement, typing, Backspace/Delete,
+ * arrow keys. Mutates `w:t` text in the source XML, then asks the host to
+ * refresh + re-layout + re-render (full relayout is single-digit ms).
+ */
+
+export interface EditorHost {
+  doc: DocxDocument;
+  /** Scroll container that hosts the rendered pages. */
+  container: HTMLElement;
+  getHandle(): RenderHandle | null;
+  /** Re-layout and re-render after a model change (host updates its handle).
+   * `dirtyBlock` is the single top-level block element (w:p / w:tbl) changed
+   * in place by a character-level edit; the host forwards it to the layout
+   * engine's incremental scan as a hint. Omitted for structural or multi-block
+   * changes, which take the engine's full block scan. */
+  rerender(dirtyBlock?: XmlElement, scope?: "local" | "global" | "background", dirtySource?: XmlElement): void;
+  zoom?: number;
+  /** Shared undo/redo stack (also fed by toolbar formatting commands). */
+  history?: EditHistory;
+  /** Cmd+B/I/U handler (host applies formatting and persists selection). */
+  onFormatShortcut?: (kind: "bold" | "italic" | "underline") => void;
+  /** Cmd/Ctrl+Alt+1..6 / 0 handler: apply Heading N / Normal (null). */
+  onStyleShortcut?: (styleId: string | null) => void;
+  /** Text-context and keyboard commands implemented by the public editor API. */
+  onTextCommand?: (
+    command: "link" | "comment" | "alignLeft" | "alignCenter" | "alignRight" | "justify" | "bullet" | "number",
+  ) => void;
+  /**
+   * Suppresses the built-in right-click text menu. The editor still normalizes
+   * the selection (selecting the word under the pointer when nothing is
+   * selected) and still calls `preventDefault`, then hands off to
+   * `onContextMenuRequest` instead of building its own DOM menu — so a host
+   * that renders menus with its own UI toolkit owns that chrome entirely.
+   */
+  suppressContextMenu?: boolean;
+  /** Called in place of the built-in text menu when `suppressContextMenu` is set. */
+  onContextMenuRequest?: (info: EditorContextMenuRequest) => void;
+  /**
+   * Suppresses the built-in floating wrap/size mini toolbar shown next to a
+   * selected drawing. The selection border, resize handles and move grip are
+   * still drawn (they are direct-manipulation affordances, not chrome), so the
+   * host can supply its own toolbar driven by `getSelectedObjectContext()` and
+   * `runSelectedObjectCommand()`, and observe selection via the
+   * `dxw-object-selection` document event.
+   */
+  suppressObjectToolbar?: boolean;
+  /**
+   * Host-supplied prompts used by the selected-object and watermark commands in
+   * place of the built-in dialogs. Any provider left undefined falls back to the
+   * built-in dialog for that prompt.
+   */
+  dialogs?: EditorDialogs;
+}
+
+/** Where the host should show its menu, and what the selection supports. */
+export interface EditorContextMenuRequest {
+  /** Viewport coordinates of the right-click. */
+  x: number;
+  y: number;
+  /** Whether a non-empty text selection exists (Copy/Cut/Bold/… are meaningful). */
+  hasSelection: boolean;
+  /** True when the click landed inside a header/footer region. */
+  inHeaderFooter: boolean;
+}
+
+/** Prompt providers a host can substitute for the built-in dialogs. */
+export interface EditorDialogs {
+  text?: (options: TextInputDialogOptions) => Promise<string | null>;
+  numberPair?: (options: NumberPairDialogOptions) => Promise<NumberPairDialogValue | null>;
+  /** Resolves to a color, `null` to clear it, or `undefined` when cancelled. */
+  color?: (options: ColorDialogOptions) => Promise<string | null | undefined>;
+  lineStyle?: (options: LineStyleDialogValue & { title: string }) => Promise<LineStyleDialogValue | null>;
+}
+
+interface Caret {
+  t: XmlElement;
+  run: Run;
+  /** Char offset within t.text. */
+  offset: number;
+  /** Wrap-boundary affinity. "end" binds the caret to the span ENDING at the
+   * offset (set after typing/deleting, so the caret stays at the end of the
+   * upper line - Word's behavior); undefined keeps the default binding to the
+   * following span (clicking the start of a wrapped line). */
+  bias?: "end";
+}
+
+interface SelPoint {
+  t: XmlElement;
+  offset: number;
+  /** Wrap-boundary affinity carried into the caret (see Caret.bias). */
+  bias?: "end";
+}
+
+/** First text node under a binding element - small-caps reduced segments
+ * nest theirs inside an inner sizing span. */
+function deepTextNode(el: HTMLElement): Node | null {
+  let n: Node | null = el.firstChild;
+  while (n && n.nodeType !== Node.TEXT_NODE) n = n.firstChild;
+  return n;
+}
+
+function textElements(el: XmlElement): XmlElement[] {
+  const out: XmlElement[] = [];
+  const walk = (node: XmlElement): void => {
+    if (localName(node.name) === "t") out.push(node);
+    for (const child of node.children) walk(child);
+  };
+  walk(el);
+  return out;
+}
+
+function clearListParagraphFormatting(doc: DocxDocument, paragraph: XmlElement): boolean {
+  const pPr = paragraph.children.find((child) => localName(child.name) === "pPr");
+  if (!pPr) return false;
+  const style = pPr.children.find((child) => localName(child.name) === "pStyle");
+  const styleHasNumbering = !!resolveParagraphStyleChain(doc.styles, attr(style, "val"), false).pPr.numbering;
+  const hasDirectNumbering = pPr.children.some((child) => localName(child.name) === "numPr");
+  if (!hasDirectNumbering && !styleHasNumbering) return false;
+  pPr.children = pPr.children.filter((child) => {
+    const name = localName(child.name);
+    return name !== "numPr" && !(name === "pStyle" && styleHasNumbering);
+  });
+  return true;
+}
+
+function emptyParagraphLike(el: XmlElement): { paragraph: XmlElement; text: XmlElement } {
+  const prefix = el.name.includes(":") ? el.name.slice(0, el.name.indexOf(":") + 1) : "";
+  const text: XmlElement = {
+    name: `${prefix}t`,
+    attrs: { "xml:space": "preserve" },
+    children: [],
+    text: "",
+  };
+  return {
+    paragraph: {
+      name: `${prefix}p`,
+      attrs: {},
+      children: [{ name: `${prefix}r`, attrs: {}, children: [text], text: "" }],
+      text: "",
+    },
+    text,
+  };
+}
+
+function removeDrawingRun(doc: DocxDocument, src: XmlElement): boolean {
+  // A text-box selection can resolve to an element inside w:txbxContent.
+  // Climb out to the drawing container first so the first nested text run is
+  // never mistaken for the outer run that owns the object.
+  let drawing: XmlElement | undefined = src;
+  while (drawing) {
+    const name = localName(drawing.name);
+    if (name === "drawing" || name === "pict" || name === "object" || name === "AlternateContent") break;
+    drawing = doc.findParentOf(drawing);
+  }
+  if (!drawing) return false;
+  let run: XmlElement | undefined = doc.findParentOf(drawing);
+  while (run && localName(run.name) !== "r") run = doc.findParentOf(run);
+  const parent = run ? doc.findParentOf(run) : undefined;
+  if (!run || !parent) return false;
+  parent.children.splice(parent.children.indexOf(run), 1);
+  return true;
+}
+
+function pointInPolygon(point: { x: number; y: number }, polygon: readonly { x: number; y: number }[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const a = polygon[i];
+    const b = polygon[j];
+    if (
+      (a.y > point.y) !== (b.y > point.y) &&
+      point.x < ((b.x - a.x) * (point.y - a.y)) / (b.y - a.y) + a.x
+    ) inside = !inside;
+  }
+  return inside;
+}
+
+export class DocxEditor {
+  private caret: Caret | null = null;
+  /** Header/footer editing is gated behind double-click, like Word. */
+  private inHeaderFooter = false;
+  /** Page whose header/footer is being edited. The same hdr/ftr XML renders
+   * on every page, so the caret needs this to pick the right page's copy. */
+  private hfPage: string | null = null;
+  /** Independently edited text-box story. The drawing stays owned by its
+   * source part (including a header), while caret/selection scope stays
+   * inside its txbxContent instead of entering header/footer mode. */
+  private textboxStory: XmlElement | null = null;
+  private textboxStoryPage: string | null = null;
+  /** Owned selection (native selection is disabled in edit mode — we paint
+   * our own highlight, which kills the flicker and survives toolbar focus). */
+  private selection: { anchor: SelPoint; focus: SelPoint } | null = null;
+  private selectionRects: HTMLElement[] = [];
+  private selectedAll = false;
+  /** Header/footer membership for hit-testing and caret movement. Rebuilt only
+   * when refresh() replaces the parsed model; header/footer trees are tiny. */
+  private regionModelVersion = -1;
+  private headerFooterElements = new WeakSet<XmlElement>();
+  /** A click-and-type placement in body whitespace has already recorded the undo
+   * snapshot that the following text insertion belongs to. */
+  private pendingClickTypeCheckpoint = false;
+  private clickTypeCheckpointUntil = 0;
+  private textContextMenu: HTMLDivElement | null = null;
+  /** True while a drag-selection is in progress (checked by onMouseUp, which
+   * bubbles from the container BEFORE the document-level drag-end listener). */
+  private dragSelecting = false;
+  private caretEl: HTMLDivElement;
+  private blinkTimer: ReturnType<typeof setInterval> | null = null;
+  /** Hidden textarea that carries keyboard focus: IME composition needs an
+   * editable target (a plain div never gets compositionstart). Keydown,
+   * copy/cut/paste all bubble from it to the container listeners. */
+  private imeEl: HTMLTextAreaElement;
+  private imeOverlay: HTMLSpanElement | null = null;
+  private composing = false;
+
+  /** Suggesting mode: edits record as OOXML revisions (w:ins/w:del) instead of
+   * mutating text directly. Toggled via setSuggesting; forces markup view so a
+   * pending suggestion shows live (underlined/struck) as you type. */
+  private suggesting = false;
+  private revisionAuthor = "You";
+  /** Revision view active before suggesting mode forced markup; restored on off. */
+  private viewBeforeSuggesting: "final" | "markup" | null = null;
+  /** Accept/reject popover for a clicked suggestion. */
+  private suggestionPopover: HTMLElement | null = null;
+
+  constructor(private host: EditorHost) {
+    this.caretEl = document.createElement("div");
+    this.caretEl.dataset.dxwCaret = "1";
+    const s = this.caretEl.style;
+    s.position = "absolute";
+    s.width = "1.5px";
+    s.background = "var(--dxw-caret, #1a1a1a)";
+    s.pointerEvents = "none";
+    s.display = "none";
+    s.zIndex = "10";
+    this.imeEl = document.createElement("textarea");
+    const t = this.imeEl.style;
+    t.position = "absolute";
+    t.left = "0";
+    t.top = "0";
+    t.width = "1px";
+    t.height = "1px";
+    t.opacity = "0";
+    t.border = "0";
+    t.padding = "0";
+    t.resize = "none";
+    t.overflow = "hidden";
+    this.imeEl.setAttribute("autocorrect", "off");
+    this.imeEl.setAttribute("autocapitalize", "off");
+    this.imeEl.setAttribute("spellcheck", "false");
+    this.imeEl.tabIndex = -1;
+  }
+
+  /** Focus the hidden text target (keeps IME working); falls back to the
+   * container if the textarea is not attached yet. */
+  private focusText(): void {
+    if (!this.imeEl.isConnected) this.host.container.appendChild(this.imeEl);
+    if (this.imeEl.isConnected) this.imeEl.focus({ preventScroll: true });
+    else this.host.container.focus({ preventScroll: true });
+  }
+
+  private onCompositionStart = (): void => {
+    this.composing = true;
+    const surface = this.caretEl.parentElement;
+    if (surface && this.caretEl.style.display !== "none") {
+      this.imeOverlay = document.createElement("span");
+      const o = this.imeOverlay.style;
+      o.position = "absolute";
+      o.left = this.caretEl.style.left;
+      const h = parseFloat(this.caretEl.style.height || "16");
+      o.top = this.caretEl.style.top;
+      o.font = `${Math.round(h * 0.82)}px sans-serif`;
+      o.lineHeight = this.caretEl.style.height;
+      o.textDecoration = "underline";
+      o.whiteSpace = "pre";
+      o.background = "rgba(26,115,232,0.08)";
+      o.zIndex = "10";
+      surface.appendChild(this.imeOverlay);
+    }
+  };
+
+  private onCompositionUpdate = (e: CompositionEvent): void => {
+    if (this.imeOverlay) this.imeOverlay.textContent = e.data;
+  };
+
+  private onCompositionEnd = (e: CompositionEvent): void => {
+    this.composing = false;
+    this.imeOverlay?.remove();
+    this.imeOverlay = null;
+    this.imeEl.value = "";
+    if (e.data) this.insertText(e.data);
+  };
+
+  /** Re-apply editing chrome after the host re-renders the pages. */
+  afterRender(): void {
+    this.applyHfChrome();
+    this.paintSelection();
+    this.positionCaret();
+    if (this.caret || this.selection) this.focusText();
+  }
+
+  /** Repaint only state affected by virtualized page mounts. Scrolling keeps
+   * the current focus and skips header/footer mode notifications in body mode. */
+  afterViewportChange(): void {
+    if (this.inHeaderFooter) this.applyHfChrome();
+    if (this.selection) this.paintSelection();
+    if (this.caret) this.positionCaret();
+  }
+
+  // ---------- owned selection ----------
+
+  hasSelection(): boolean {
+    return this.selection !== null;
+  }
+
+  clearSelection(): void {
+    this.selection = null;
+    this.selectedAll = false;
+    this.paintSelection();
+    this.notifySelection();
+  }
+
+  private notifySelection(): void {
+    document.dispatchEvent(new CustomEvent("dxw-selection"));
+  }
+
+  /** Ordinal position of a selection point in paint order. */
+  private pointIndex(pt: SelPoint): number | null {
+    const handle = this.host.getHandle();
+    if (!handle) return null;
+    // Prefer the binding that contains the offset strictly inside its range;
+    // a boundary offset (end of one span == start of the next) would
+    // otherwise resolve to the preceding span — usually a space.
+    let boundary: number | null = null;
+    for (let i = 0; i < handle.bindings.length; i++) {
+      const src = handle.bindings[i].item.src;
+      if (!src?.t || src.t !== pt.t) continue;
+      const start = src.offset;
+      const end = src.offset + handle.bindings[i].item.text.length;
+      if (pt.offset >= start && pt.offset < end) return i * 1e6 + (pt.offset - start);
+      if (pt.offset === end && boundary === null) boundary = i * 1e6 + (pt.offset - start);
+    }
+    return boundary;
+  }
+
+  private activeTextItems(): TextItem[] {
+    const handle = this.host.getHandle();
+    if (!handle) return [];
+    if (this.textboxStory) {
+      return handle.bindings
+        .filter(
+          (binding) =>
+            !!binding.item.src?.t &&
+            binding.item.textboxStory === this.textboxStory &&
+            (!this.textboxStoryPage ||
+              (binding.el.closest(".dxw-page") as HTMLElement | null)?.dataset.page === this.textboxStoryPage),
+        )
+        .map((binding) => binding.item);
+    }
+    const activeTexts = new Set<XmlElement>();
+    const collect = (element: XmlElement): void => {
+      if (localName(element.name) === "t") activeTexts.add(element);
+      for (const child of element.children) collect(child);
+    };
+    for (const root of this.host.doc.editableRoots()) {
+      const name = localName(root.name);
+      const headerFooter = name === "hdr" || name === "ftr";
+      if (headerFooter === this.inHeaderFooter) collect(root);
+    }
+    const items = handle._pages
+      ? handle._pages.flatMap((page) => page.page.items)
+      : handle.bindings.map((binding) => binding.item);
+    return items.filter(
+      (item): item is TextItem =>
+        item.kind === "text" &&
+        !!item.src?.t &&
+        !item.textboxStory &&
+        activeTexts.has(item.src.t as XmlElement),
+    );
+  }
+
+  private belongsToTextboxStory(t: XmlElement, story = this.textboxStory): boolean {
+    if (!story) return false;
+    let current: XmlElement | undefined = t;
+    while (current) {
+      if (current === story) return true;
+      current = this.host.doc.findParentOf(current);
+    }
+    return false;
+  }
+
+  /** Segments covered by the owned selection, in document paint order. */
+  getSelectionSegments(): SelectionSegment[] {
+    const sel = this.selection;
+    const handle = this.host.getHandle();
+    if (!sel || !handle) return [];
+    if (this.selectedAll) {
+      const segments: SelectionSegment[] = [];
+      for (const item of this.activeTextItems()) {
+        const src = item.src!;
+        if (item.text.length === 0) continue;
+        const segment: SelectionSegment = {
+          run: src.run,
+          t: src.t,
+          start: src.offset,
+          end: src.offset + item.text.length,
+          props: item.props,
+        };
+        const previous = segments[segments.length - 1];
+        if (previous && previous.t === segment.t && segment.start <= previous.end + 1) {
+          previous.end = Math.max(previous.end, segment.end);
+        } else {
+          segments.push(segment);
+        }
+      }
+      return segments;
+    }
+    let a = this.pointIndex(sel.anchor);
+    let f = this.pointIndex(sel.focus);
+    if (a === null || f === null) return [];
+    let [startPt, endPt] = a <= f ? [sel.anchor, sel.focus] : [sel.focus, sel.anchor];
+    if (a > f) [a, f] = [f, a];
+    const segments: SelectionSegment[] = [];
+    const startIdx = Math.floor(a / 1e6);
+    const endIdx = Math.floor(f / 1e6);
+    for (let i = startIdx; i <= endIdx; i++) {
+      const b = handle.bindings[i];
+      const src = b.item.src;
+      if (!src?.t || b.item.text.length === 0) continue;
+      let s0 = src.offset;
+      let e0 = src.offset + b.item.text.length;
+      if (i === startIdx) s0 = Math.max(s0, startPt.offset);
+      if (i === endIdx) e0 = Math.min(e0, endPt.offset);
+      if (s0 >= e0) continue;
+      segments.push({
+        run: src.run,
+        t: src.t,
+        start: s0,
+        end: e0,
+        props: b.item.props,
+      });
+    }
+    // merge adjacent on same t
+    const merged: SelectionSegment[] = [];
+    for (const seg of segments) {
+      const prev = merged[merged.length - 1];
+      if (prev && prev.t === seg.t && seg.start <= prev.end + 1) prev.end = Math.max(prev.end, seg.end);
+      else merged.push(seg);
+    }
+    return merged;
+  }
+
+  /** Current caret or selection-focus as a point (for keyboard extension). */
+  private focusPoint(): SelPoint | null {
+    if (this.selection) return this.selection.focus;
+    if (this.caret) return { t: this.caret.t, offset: this.caret.offset };
+    return null;
+  }
+
+  private anchorPoint(): SelPoint | null {
+    if (this.selection) return this.selection.anchor;
+    if (this.caret) return { t: this.caret.t, offset: this.caret.offset };
+    return null;
+  }
+
+  /** Step a point by one character across item boundaries in paint order. */
+  private stepPoint(pt: SelPoint, delta: -1 | 1): SelPoint | null {
+    // Grapheme-cluster step (see moveCaret): shift+arrow selection extends by
+    // whole clusters, so a selection edge never splits a conjunct.
+    const next = graphemeStep(pt.t.text, pt.offset, delta);
+    if (next !== null) return { t: pt.t, offset: next };
+    const handle = this.host.getHandle();
+    if (!handle) return null;
+    const bindings = handle.bindings.filter((b) => b.item.src?.t);
+    const idx = bindings.findIndex(
+      (b) =>
+        b.item.src!.t === pt.t &&
+        pt.offset >= b.item.src!.offset &&
+        pt.offset <= b.item.src!.offset + b.item.text.length,
+    );
+    const neighbor = bindings[idx + delta];
+    if (idx === -1 || !neighbor?.item.src?.t) return null;
+    const src = neighbor.item.src;
+    // Paint order interleaves body and header/footer items — don't step
+    // across the region boundary.
+    if (!this.inActiveRegion(src.t as XmlElement)) return null;
+    return {
+      t: src.t as XmlElement,
+      offset: delta === -1 ? src.offset + neighbor.item.text.length : src.offset,
+    };
+  }
+
+  /** Point one visual line above/below the focus, keeping the x position. */
+  private stepPointVertically(pt: SelPoint, dir: -1 | 1): SelPoint | null {
+    const handle = this.host.getHandle();
+    if (!handle) return null;
+    const binding = handle.bindings.find(
+      (b) =>
+        b.item.src?.t === pt.t &&
+        pt.offset >= b.item.src.offset &&
+        pt.offset <= b.item.src.offset + b.item.text.length,
+    );
+    if (!binding) return null;
+    const rect = binding.el.getBoundingClientRect();
+    const localFrac = binding.item.text.length
+      ? (pt.offset - binding.item.src!.offset) / binding.item.text.length
+      : 0;
+    const x = rect.left + rect.width * localFrac;
+    const lineH = Math.max(rect.height, 8);
+    for (let step = 1; step <= 6; step++) {
+      const y = dir === -1 ? rect.top - step * lineH * 0.9 : rect.bottom + step * lineH * 0.9 - lineH / 2;
+      const c = this.caretFromPoint(x, y) ?? this.nearestCaret(x, y);
+      if (c && !this.inActiveRegion(c.t)) continue; // don't cross into the dimmed region
+      if (c && !(c.t === pt.t && c.offset === pt.offset)) return { t: c.t, offset: c.offset };
+    }
+    return null;
+  }
+
+  /** First/last point of the focus's visual line. */
+  private lineEdgePoint(pt: SelPoint, edge: "start" | "end"): SelPoint | null {
+    const handle = this.host.getHandle();
+    if (!handle) return null;
+    const bindings = handle.bindings;
+    const idx = bindings.findIndex(
+      (b) =>
+        b.item.src?.t === pt.t &&
+        pt.offset >= b.item.src.offset &&
+        pt.offset <= b.item.src.offset + b.item.text.length,
+    );
+    if (idx === -1) return null;
+    const surface = bindings[idx].el.parentElement;
+    const top = bindings[idx].item.lineTop;
+    // Neighbor cells in a table row share the same lineTop — Home/End stay
+    // inside the cell, not the visual row (Word's behavior).
+    const tcOf = (t: XmlElement): XmlElement | null => {
+      let cur = this.host.doc.findParentOf(t);
+      while (cur) {
+        if (localName(cur.name) === "tc") return cur;
+        cur = this.host.doc.findParentOf(cur);
+      }
+      return null;
+    };
+    const homeTc = tcOf(pt.t);
+    let i = idx;
+    const onSameLine = (k: number) =>
+      k >= 0 && k < bindings.length &&
+      bindings[k].el.parentElement === surface &&
+      Math.abs(bindings[k].item.lineTop - top) < 0.5 &&
+      !!bindings[k].item.src?.t &&
+      tcOf(bindings[k].item.src!.t as XmlElement) === homeTc;
+    if (edge === "start") {
+      while (onSameLine(i - 1)) i--;
+      const src = bindings[i].item.src!;
+      return { t: src.t as XmlElement, offset: src.offset };
+    }
+    while (onSameLine(i + 1)) i++;
+    const src = bindings[i].item.src!;
+    // End of a wrapped line: bind to the span ending here, not the next
+    // line's first span (which shares the same offset).
+    return { t: src.t as XmlElement, offset: src.offset + bindings[i].item.text.length, bias: "end" };
+  }
+
+  /** Start of the current/adjacent paragraph in document order. Cmd+Up first
+   * reaches the current paragraph start, then the previous one; Cmd+Down
+   * reaches the next paragraph. */
+  private paragraphPoint(pt: SelPoint, dir: -1 | 1): SelPoint | null {
+    const handle = this.host.getHandle();
+    if (!handle?._pages) return null;
+    const byText = new Map<XmlElement, { point: SelPoint; page: number }>();
+    for (let page = 0; page < handle._pages.length; page++) {
+      for (const item of handle._pages[page].page.items) {
+        if (item.kind !== "text" || !item.src?.t) continue;
+        const previous = byText.get(item.src.t);
+        if (!previous || item.src.offset < previous.point.offset) {
+          byText.set(item.src.t, { point: { t: item.src.t, offset: item.src.offset }, page });
+        }
+      }
+    }
+    const starts: { paragraph: XmlElement; point: SelPoint; page: number }[] = [];
+    const seen = new Set<XmlElement>();
+    const walk = (element: XmlElement, paragraph: XmlElement | null): void => {
+      if (localName(element.name) === "p") paragraph = element;
+      const start = byText.get(element);
+      if (paragraph && start && !seen.has(paragraph)) {
+        seen.add(paragraph);
+        starts.push({ paragraph, ...start });
+      }
+      for (const child of element.children) walk(child, paragraph);
+    };
+    const roots = this.textboxStory ? [this.textboxStory] : this.host.doc.editableRoots();
+    for (const root of roots) {
+      const name = localName(root.name);
+      if (!this.textboxStory && (name === "hdr" || name === "ftr") !== this.inHeaderFooter) continue;
+      walk(root, null);
+    }
+    const current = paragraphOf(this.host.doc, pt.t);
+    const index = starts.findIndex((entry) => entry.paragraph === current);
+    if (index === -1) return null;
+    const atStart = pt.t === starts[index].point.t && pt.offset === starts[index].point.offset;
+    const target = starts[dir === -1 && !atStart ? index : index + dir];
+    if (!target) return null;
+    const page = handle._pages[target.page];
+    if (!page.mounted) {
+      page.el.scrollIntoView({ block: "center", behavior: "instant" });
+      handle.updateViewport?.();
+    }
+    return target.point;
+  }
+
+  private setSelectionOrCaret(anchor: SelPoint, focus: SelPoint): void {
+    if (anchor.t === focus.t && anchor.offset === focus.offset) {
+      this.clearSelection();
+      this.caret = { t: focus.t, run: this.caret?.run ?? ({} as Caret["run"]), offset: focus.offset, bias: focus.bias };
+      this.positionCaret();
+      return;
+    }
+    this.hideCaret();
+    this.selectedAll = false;
+    this.selection = { anchor, focus };
+    this.paintSelection();
+    this.notifySelection();
+  }
+
+  /** Extend (shift) or move the focus; used by keyboard selection. */
+  private moveFocus(compute: (pt: SelPoint) => SelPoint | null, extend: boolean): void {
+    const focus = this.focusPoint();
+    const anchor = this.anchorPoint();
+    if (!focus || !anchor) return;
+    const next = compute(focus);
+    if (!next) return;
+    if (extend) {
+      this.setSelectionOrCaret(anchor, next);
+    } else {
+      this.clearSelection();
+      this.caret = { t: next.t, run: this.caret?.run ?? ({} as Caret["run"]), offset: next.offset, bias: next.bias };
+      this.positionCaret();
+    }
+  }
+
+  selectAll(): void {
+    const editable = this.activeTextItems();
+    if (editable.length === 0) return;
+    const first = editable[0].src!;
+    const lastItem = editable[editable.length - 1];
+    const last = lastItem.src!;
+    this.hideCaret();
+    this.selectedAll = true;
+    this.selection = {
+      anchor: { t: first.t as XmlElement, offset: first.offset },
+      focus: { t: last.t as XmlElement, offset: last.offset + lastItem.text.length },
+    };
+    this.paintSelection();
+    this.notifySelection();
+  }
+
+  isEntireDocumentSelected(): boolean {
+    return this.selectedAll;
+  }
+
+  /** Select the given post-edit ranges (used after formatting to persist). */
+  selectRanges(ranges: { t: XmlElement; start: number; end: number }[]): void {
+    if (ranges.length === 0) return;
+    this.selectedAll = false;
+    const first = ranges[0];
+    const last = ranges[ranges.length - 1];
+    this.selection = {
+      anchor: { t: first.t, offset: first.start },
+      focus: { t: last.t, offset: last.end },
+    };
+    this.paintSelection();
+    this.notifySelection();
+  }
+
+  private paintSelection(): void {
+    for (const r of this.selectionRects) r.remove();
+    this.selectionRects = [];
+    const sel = this.selection;
+    const handle = this.host.getHandle();
+    if (!sel || !handle) return;
+    const activeTexts = this.selectedAll
+      ? new Set(this.activeTextItems().map((item) => item.src!.t))
+      : null;
+    const bindings = activeTexts
+      ? handle.bindings.filter((binding) => !!binding.item.src?.t && activeTexts.has(binding.item.src.t))
+      : handle.bindings;
+    if (bindings.length === 0) return;
+    let a = this.selectedAll ? 0 : this.pointIndex(sel.anchor);
+    let f = this.selectedAll
+      ? (bindings.length - 1) * 1e6 + bindings[bindings.length - 1].item.text.length
+      : this.pointIndex(sel.focus);
+    if (a === null || f === null) return;
+    const [startPt, endPt] = this.selectedAll
+      ? [
+          { t: bindings[0].item.src!.t as XmlElement, offset: bindings[0].item.src!.offset },
+          {
+            t: bindings[bindings.length - 1].item.src!.t as XmlElement,
+            offset:
+              bindings[bindings.length - 1].item.src!.offset +
+              bindings[bindings.length - 1].item.text.length,
+          },
+        ]
+      : a <= f
+        ? [sel.anchor, sel.focus]
+        : [sel.focus, sel.anchor];
+    if (a > f) [a, f] = [f, a];
+    const startIdx = Math.floor(a / 1e6);
+    const endIdx = Math.floor(f / 1e6);
+    const zoom = this.host.zoom ?? 1;
+
+    // One rect per visual line, not per binding: word-granular documents
+    // have thousands of bindings per page, and per-binding rects make
+    // drag-selection unusably slow.
+    let run: { surface: HTMLElement; top: number; height: number; x0: number; x1: number } | null = null;
+    const lineRects: { surface: HTMLElement; top: number; height: number; x0: number; x1: number }[] = [];
+    const flush = (selectionEndsHere: boolean): void => {
+      if (!run) return;
+      // A line that ends INSIDE the selection (it continues on a later line)
+      // highlights its newline/paragraph mark as a small stub past the last
+      // glyph, like Word - this is also what makes empty paragraphs between
+      // selected text show as selected instead of leaving a bare gap.
+      let x1 = run.x1;
+      if (!selectionEndsHere) x1 = Math.max(x1, run.x0) + run.height * 0.3;
+      if (x1 > run.x0) lineRects.push({ ...run, x1 });
+      run = null;
+    };
+
+    for (let i = startIdx; i <= endIdx; i++) {
+      const b = bindings[i];
+      const item = b.item;
+      const src = item.src;
+      if (!src?.t) continue;
+      let x0 = item.x;
+      let x1 = item.x + item.width;
+      const surface = b.el.parentElement;
+      if (!surface) continue;
+      const textNode = deepTextNode(b.el);
+      // Partial-offset edges need real glyph positions — only ever the two
+      // boundary bindings, so the DOM measurement cost stays constant.
+      if ((i === startIdx || i === endIdx) && textNode) {
+        const surfaceRect = surface.getBoundingClientRect();
+        const localX = (client: number) => (client - surfaceRect.left) / zoom;
+        try {
+          if (i === startIdx && startPt.offset > src.offset) {
+            const rg = document.createRange();
+            rg.setStart(textNode, Math.min(startPt.offset - src.offset, item.text.length));
+            rg.collapse(true);
+            const r = rg.getBoundingClientRect();
+            // Whitespace-only spans collapse to a zero rect at the viewport
+            // origin — keep the span-geometry fallback in that case.
+            if (r.height > 0) x0 = localX(r.left);
+          }
+          if (i === endIdx && endPt.offset < src.offset + item.text.length) {
+            const rg = document.createRange();
+            rg.setStart(textNode, Math.max(0, endPt.offset - src.offset));
+            rg.collapse(true);
+            const r = rg.getBoundingClientRect();
+            if (r.height > 0) x1 = localX(r.left);
+            else if (endPt.offset === src.offset) x1 = item.x; // boundary at span start
+          }
+        } catch {
+          /* keep full-span rect */
+        }
+      }
+      if (run && (run.surface !== surface || run.top !== item.lineTop)) flush(false);
+      if (!run) {
+        run = { surface, top: item.lineTop, height: item.lineHeight, x0, x1 };
+      } else {
+        run.x0 = Math.min(run.x0, x0);
+        run.x1 = Math.max(run.x1, x1);
+        run.height = Math.max(run.height, item.lineHeight);
+      }
+    }
+    flush(true);
+
+    // Word paints a CONTINUOUS block through paragraph spacing: stretch each
+    // line rect down to the next selected line's top when the gap is small
+    // (same surface, same flow - column/cell jumps keep their real height).
+    for (let i = 0; i < lineRects.length - 1; i++) {
+      const cur = lineRects[i];
+      const next = lineRects[i + 1];
+      if (cur.surface !== next.surface) continue;
+      const gap = next.top - (cur.top + cur.height);
+      if (gap > 0 && gap < cur.height * 2) cur.height += gap;
+    }
+    for (const r of lineRects) {
+      const rect = document.createElement("div");
+      rect.className = "dxw-sel";
+      rect.style.cssText =
+        `position:absolute;left:${r.x0}px;top:${r.top}px;width:${r.x1 - r.x0}px;` +
+        `height:${r.height}px;background:var(--dxw-selection, rgba(26,115,232,.28));pointer-events:none;z-index:4;`;
+      r.surface.appendChild(rect);
+      this.selectionRects.push(rect);
+    }
+  }
+
+  /** Word-style cue: dim the inactive region; dashed boundary + tab labels
+   * while editing headers/footers. */
+  /** Enter and, when needed, create a header/footer on the caret's page. */
+  enterHeaderFooter(kind: "header" | "footer"): boolean {
+    const handle = this.host.getHandle();
+    if (!handle) return false;
+    const caretBinding = this.caret
+      ? handle.bindings.find((binding) => binding.item.src?.t === this.caret!.t)
+      : undefined;
+    const pageEl = (caretBinding?.el.closest(".dxw-page") ?? handle.root.querySelector(".dxw-page")) as HTMLElement | null;
+    if (!pageEl) return false;
+    const caret = this.hfCaretForBand(pageEl, kind);
+    if (!caret) return false;
+    this.textboxStory = null;
+    this.textboxStoryPage = null;
+    this.inHeaderFooter = true;
+    this.hfPage = pageEl.dataset.page ?? null;
+    this.clearSelection();
+    this.deselectInkGroup();
+    this.deselectImage();
+    this.deselectWordArt();
+    this.caret = caret;
+    this.applyHfChrome();
+    this.positionCaret();
+    this.focusText();
+    return true;
+  }
+
+  /** Leave header/footer editing and return to the body (hotbar Close). */
+  exitHeaderFooter(): void {
+    if (!this.inHeaderFooter) return;
+    this.inHeaderFooter = false;
+    this.caret = null;
+    this.clearSelection();
+    // Drop any header/footer image/WordArt selection so its chrome can't
+    // linger (and be resized/dragged) once we're back in the body.
+    this.deselectImage();
+    this.deselectWordArt();
+    this.applyHfChrome();
+    this.focusText();
+  }
+
+  private enterTextboxStory(src: XmlElement, clientX: number, clientY: number): void {
+    const handle = this.host.getHandle();
+    if (!handle) return;
+    const page = (document.elementFromPoint(clientX, clientY) as HTMLElement | null)?.closest(
+      ".dxw-page",
+    ) as HTMLElement | null;
+    this.inHeaderFooter = false;
+    this.hfPage = null;
+    this.textboxStory = src;
+    this.textboxStoryPage = page?.dataset.page ?? null;
+    this.applyHfChrome();
+    this.clearSelection();
+    this.deselectImage();
+    const pointed = this.caretFromPoint(clientX, clientY);
+    const binding =
+      (pointed && this.belongsToTextboxStory(pointed.t, src)
+        ? handle.bindings.find((candidate) => candidate.item.src?.t === pointed.t)
+        : undefined) ??
+      handle.bindings.find(
+        (candidate) =>
+          candidate.item.textboxStory === src &&
+          (!this.textboxStoryPage ||
+            (candidate.el.closest(".dxw-page") as HTMLElement | null)?.dataset.page === this.textboxStoryPage),
+      );
+    const source = pointed && this.belongsToTextboxStory(pointed.t, src) ? pointed : binding?.item.src;
+    if (!source?.t) {
+      this.textboxStory = null;
+      this.textboxStoryPage = null;
+      return;
+    }
+    this.caret = {
+      t: source.t as XmlElement,
+      run: source.run,
+      offset: source.offset,
+    };
+    this.positionCaret();
+    this.focusText();
+    this.notifySelection();
+  }
+
+  private exitTextboxStory(selectObject: boolean): void {
+    const src = this.textboxStory;
+    const page = this.textboxStoryPage;
+    this.textboxStory = null;
+    this.textboxStoryPage = null;
+    this.clearSelection();
+    this.hideCaret();
+    if (selectObject && src) {
+      const pageEl = page
+        ? Array.from(this.host.getHandle()?.root.querySelectorAll<HTMLElement>(".dxw-page") ?? [])
+            .find((candidate) => candidate.dataset.page === page)
+        : null;
+      const rect = pageEl?.getBoundingClientRect();
+      this.reselectImage(src, rect ? { x: rect.left, y: rect.top } : undefined);
+    }
+    this.focusText();
+  }
+
+  private applyHfChrome(): void {
+    const root = this.host.getHandle()?.root;
+    if (!root) return;
+    root.classList.toggle("dxw-hf-mode", this.inHeaderFooter);
+    root.classList.toggle("dxw-body-mode", !this.inHeaderFooter);
+    // Hosts show contextual header/footer tools (hotbar) off this signal.
+    this.host.container.dispatchEvent(
+      new CustomEvent("dxw-hfmode", { detail: { active: this.inHeaderFooter }, bubbles: true }),
+    );
+    root.querySelectorAll(".dxw-hf-marker").forEach((m) => m.remove());
+    if (!this.inHeaderFooter) return;
+    for (const pageEl of Array.from(root.querySelectorAll<HTMLElement>(".dxw-page"))) {
+      const surface = pageEl.firstElementChild as HTMLElement | null;
+      if (!surface) continue;
+      const bodyTop = parseFloat(pageEl.dataset.bodyTop ?? "96");
+      const bodyBottom = parseFloat(pageEl.dataset.bodyBottom ?? "0");
+      const mk = (y: number, label: string, labelBelow: boolean) => {
+        const line = document.createElement("div");
+        line.className = "dxw-hf-marker";
+        line.style.cssText = `position:absolute;left:0;right:0;top:${y}px;border-top:1.5px dashed #9aa0a6;pointer-events:none;z-index:8;`;
+        const tag = document.createElement("div");
+        tag.className = "dxw-hf-marker";
+        tag.textContent = label;
+        tag.style.cssText =
+          `position:absolute;left:24px;top:${labelBelow ? y : y - 17}px;height:17px;line-height:17px;` +
+          `padding:0 8px;font:11px system-ui,sans-serif;color:#fff;background:#9aa0a6;` +
+          `border-radius:${labelBelow ? "0 0 4px 4px" : "4px 4px 0 0"};pointer-events:none;z-index:8;`;
+        surface.appendChild(line);
+        surface.appendChild(tag);
+      };
+      mk(bodyTop, "Header", true);
+      if (bodyBottom > 0) mk(bodyBottom, "Footer", false);
+    }
+  }
+
+  attach(): void {
+    const addedTrailingParagraph = ensureParagraphAfterTerminalBlock(this.host.doc);
+    if (this.host.history) {
+      this.host.history.getCaret = () =>
+        this.caret ? { t: this.caret.t, offset: this.caret.offset } : null;
+      this.host.history.setCaret = (t, offset) => {
+        this.caret = { t, run: this.caret?.run ?? ({} as Caret["run"]), offset };
+      };
+      this.host.history.applyTextChanges = (changes) => {
+        for (const t of changes) if (!this.syncTextModel(t)) return false;
+        return true;
+      };
+    }
+    const c = this.host.container;
+    c.tabIndex = 0;
+    c.style.outline = "none";
+    c.addEventListener("mousedown", this.onGripMouseDown, true);
+    c.addEventListener("pointerdown", this.onModel3DPointerDown, true);
+    c.addEventListener("mouseup", this.onMouseUp);
+    c.addEventListener("dxw-model3d-rotate", this.onModel3DRotate as EventListener);
+    c.addEventListener("keydown", this.onKeyDown);
+    c.appendChild(this.imeEl);
+    this.imeEl.addEventListener("compositionstart", this.onCompositionStart);
+    this.imeEl.addEventListener("compositionupdate", this.onCompositionUpdate);
+    this.imeEl.addEventListener("compositionend", this.onCompositionEnd);
+    c.addEventListener("copy", this.onCopy);
+    c.addEventListener("cut", this.onCut);
+    c.addEventListener("paste", this.onPaste);
+    c.addEventListener("contextmenu", this.onContextMenu);
+    c.addEventListener("dragover", this.onDragOver);
+    c.addEventListener("drop", this.onDrop);
+    this.applyHfChrome();
+    if (addedTrailingParagraph) this.host.rerender();
+  }
+
+  detach(): void {
+    if (this.host.history) this.host.history.applyTextChanges = null;
+    const c = this.host.container;
+    c.removeEventListener("mousedown", this.onGripMouseDown, true);
+    c.removeEventListener("pointerdown", this.onModel3DPointerDown, true);
+    c.removeEventListener("mouseup", this.onMouseUp);
+    c.removeEventListener("dxw-model3d-rotate", this.onModel3DRotate as EventListener);
+    c.removeEventListener("keydown", this.onKeyDown);
+    this.imeEl.removeEventListener("compositionstart", this.onCompositionStart);
+    this.imeEl.removeEventListener("compositionupdate", this.onCompositionUpdate);
+    this.imeEl.removeEventListener("compositionend", this.onCompositionEnd);
+    this.imeEl.remove();
+    this.imeOverlay?.remove();
+    c.removeEventListener("copy", this.onCopy);
+    c.removeEventListener("cut", this.onCut);
+    c.removeEventListener("paste", this.onPaste);
+    c.removeEventListener("contextmenu", this.onContextMenu);
+    c.removeEventListener("dragover", this.onDragOver);
+    c.removeEventListener("drop", this.onDrop);
+    this.dismissTextContextMenu();
+    this.dismissSuggestionPopover();
+    this.setDrawingTool(null);
+    this.deselectInkGroup();
+    this.hideCaret();
+  }
+
+  private drawingTool: DrawingTool | null = null;
+
+  /** Activate or leave freehand drawing mode. */
+  setDrawingTool(tool: DrawingTool | null): void {
+    if (tool) this.deselectInkGroup();
+    this.drawingTool = tool
+      ? tool.kind === "eraser"
+        ? { kind: "eraser", size: tool.size }
+        : tool.kind === "lasso"
+          ? { kind: "lasso" }
+          : { kind: tool.kind === "highlighter" ? "highlighter" : "pen", color: tool.color, width: tool.width }
+      : null;
+    if (this.drawingTool) {
+      const kind = this.drawingTool.kind ?? "pen";
+      ensureDrawingCursorStyle();
+      this.host.container.dataset.dxwDrawingTool = kind;
+      this.host.container.style.setProperty("--dxw-drawing-cursor", drawingCursor(kind));
+    } else {
+      delete this.host.container.dataset.dxwDrawingTool;
+      this.host.container.style.removeProperty("--dxw-drawing-cursor");
+    }
+    document.dispatchEvent(new CustomEvent("dxw-drawing-tool", { detail: this.drawingTool }));
+  }
+
+  getDrawingTool(): DrawingTool | null {
+    return this.drawingTool ? { ...this.drawingTool } : null;
+  }
+
+  /** Source XML for the selected image, shape, chart, or drawing. */
+  getSelectedDrawingSource(): XmlElement | null {
+    return this.selectedImage?.src ?? null;
+  }
+
+  getSelectedChartData() {
+    const src = this.selectedImage?.src;
+    if (!src) return null;
+    return this.host.getHandle()?.drawings.find((binding) => binding.item.src === src)?.item.chartData ?? null;
+  }
+
+  getSelectedSmartArtData() {
+    const src = this.selectedImage?.src;
+    if (!src) return null;
+    return this.host.getHandle()?.drawings.find((binding) => binding.item.src === src)?.item.smartArtData ?? null;
+  }
+
+  getSelectedSmartArtTextFormat(): SmartArtTextFormat | null {
+    const src = this.selectedImage?.src;
+    if (!src || this.getSelectedObjectContext()?.kind !== "smartArt") return null;
+    return smartArtTextFormat(this.host.doc, src, this.selectedSmartArtNodeIndex ?? 0);
+  }
+
+  setSelectedSmartArtTextFormat(patch: Partial<SmartArtTextFormat>): boolean {
+    const src = this.selectedImage?.src;
+    if (!src || this.getSelectedObjectContext()?.kind !== "smartArt") return false;
+    const current = smartArtTextFormat(this.host.doc, src, this.selectedSmartArtNodeIndex ?? 0);
+    if (!current) return false;
+    const nodeIndex = this.selectedSmartArtNodeIndex;
+    this.host.history?.checkpoint();
+    if (!setSmartArtTextFormat(this.host.doc, src, { ...current, ...patch }, nodeIndex ?? undefined)) return false;
+    this.host.rerender();
+    this.reselectImage(src, undefined, nodeIndex);
+    return true;
+  }
+
+  getSelectedObjectContext(): { kind: SelectedObjectKind; canEditText: boolean; smartArtNodeSelected?: boolean; smartArtNodeIndex?: number } | null {
+    const selected = this.selectedImage;
+    if (!selected) return null;
+    if (selected.kind === "image") {
+      return { kind: selected.el.dataset.dxwModel3d ? "model3d" : "image", canEditText: false };
+    }
+    const binding = this.host.getHandle()?.drawings.find((item) => item.item.src === selected.src);
+    if (binding?.item.smartArtData) {
+      return {
+        kind: "smartArt",
+        canEditText: this.selectedSmartArtNodeIndex !== null,
+        smartArtNodeSelected: this.selectedSmartArtNodeIndex !== null,
+        smartArtNodeIndex: this.selectedSmartArtNodeIndex ?? undefined,
+      };
+    }
+    if (binding?.item.chartData) return { kind: "chart", canEditText: false };
+    const kind = isDrawingLine(selected.src) ? "line" : "shape";
+    return {
+      kind,
+      canEditText: kind === "shape" && !!binding?.item.textboxStory && !isDrawingWordArt(selected.src),
+    };
+  }
+
+  runSelectedObjectCommand(command: SelectedObjectCommand): boolean {
+    const selected = this.selectedImage;
+    const context = this.getSelectedObjectContext();
+    if (!selected || !context) return false;
+    const { src, el } = selected;
+    const selectedSmartArtNodeIndex = this.selectedSmartArtNodeIndex;
+    const reselect = () => this.reselectImage(src, undefined, selectedSmartArtNodeIndex);
+    if (command === "delete") {
+      this.deleteSelectedImage();
+      return true;
+    }
+    if (command === "bringForward" || command === "sendBackward") {
+      return this.arrangeSelectedObject(command === "bringForward" ? "bringToFront" : "sendToBack");
+    }
+    if (command.startsWith("wrap")) {
+      const mode = command === "wrapInline" ? "inline"
+        : command === "wrapSquare" ? "square"
+          : command === "wrapTopAndBottom" ? "topAndBottom"
+            : command === "wrapBehind" ? "behind" : "none";
+      this.host.history?.checkpoint();
+      const handle = this.host.getHandle();
+      const binding = selected.kind === "image"
+        ? handle?.images.find((item) => item.item.src === src)
+        : handle?.drawings.find((item) => item.item.src === src);
+      const marginLeft = this.host.doc.sections[0]?.props.marginLeft ?? 96;
+      const position = binding ? { x: binding.item.x - marginLeft, y: 0 } : undefined;
+      if (!setImageWrap(this.host.doc, src, mode, position)) return false;
+      this.host.rerender(undefined, "global");
+      reselect();
+      return true;
+    }
+    if (command === "size") {
+      void this.askNumberPair({
+        title: "Exact size",
+        firstLabel: "Width (pixels)",
+        secondLabel: "Height (pixels)",
+        value: {
+          first: Math.round(parseFloat(el.style.width) || 0),
+          second: Math.round(parseFloat(el.style.height) || 0),
+        },
+        min: 1,
+        step: 1,
+      }).then((next) => {
+        if (!next) return;
+        this.host.history?.checkpoint();
+        if (resizeDrawing(this.host.doc, src, next.first, next.second)) {
+          this.host.rerender();
+          reselect();
+        }
+      });
+      return true;
+    }
+    if (command === "position") {
+      void this.askNumberPair({
+        title: "Page position",
+        firstLabel: "X (pixels)",
+        secondLabel: "Y (pixels)",
+        value: {
+          first: Math.round(parseFloat(el.style.left) || 0),
+          second: Math.round(parseFloat(el.style.top) || 0),
+        },
+        step: 1,
+      }).then((next) => {
+        if (!next) return;
+        this.host.history?.checkpoint();
+        if (!isFloatingDrawing(src)) setImageWrap(this.host.doc, src, "square", { x: 0, y: 0 });
+        if (setFloatingPagePosition(this.host.doc, src, next.first, next.second)) {
+          this.host.rerender();
+          reselect();
+        }
+      });
+      return true;
+    }
+    if (command === "rotate") {
+      if (!["shape", "line", "image", "model3d"].includes(context.kind)) return false;
+      void this.askText({
+        title: "Rotation",
+        label: "Degrees clockwise",
+        value: String(drawingRotation(src)),
+        inputType: "number",
+        step: 1,
+      }).then((next) => {
+        if (next === null) return;
+        const degrees = parseFloat(next);
+        if (!Number.isFinite(degrees)) return;
+        this.host.history?.checkpoint();
+        if (setDrawingRotation(this.host.doc, src, degrees)) {
+          this.host.rerender(undefined, "global");
+          reselect();
+        }
+      });
+      return true;
+    }
+    if (command === "altText") {
+      if (context.kind !== "image" && context.kind !== "model3d") return false;
+      void this.askText({
+        title: "Alternative text",
+        label: "Describe this object for screen readers",
+        value: imageAltText(src),
+      }).then((next) => {
+        if (next === null) return;
+        this.host.history?.checkpoint();
+        if (setImageAltText(this.host.doc, src, next)) {
+          this.host.rerender();
+          reselect();
+        }
+      });
+      return true;
+    }
+    if (command === "editText") {
+      if (!context.canEditText) return false;
+      if (context.kind === "smartArt" && selectedSmartArtNodeIndex !== null) {
+        this.editSmartArtNodeText(src, selectedSmartArtNodeIndex);
+        return true;
+      }
+      const binding = this.host.getHandle()?.drawings.find((item) => item.item.src === src);
+      if (!binding) return false;
+      const rect = binding.el.getBoundingClientRect();
+      this.enterTextboxStory(src, rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return true;
+    }
+    if (command === "fill") {
+      if (context.kind !== "shape" && context.kind !== "smartArt") return false;
+      void this.askColor({
+        title: "Fill",
+        value: context.kind === "smartArt"
+          ? smartArtFillColor(this.host.doc, src, selectedSmartArtNodeIndex ?? 0)
+          : drawingFillColor(src),
+        allowNone: true,
+      }).then((next) => {
+        if (next === undefined) return;
+        this.host.history?.checkpoint();
+        const changed = context.kind === "smartArt"
+          ? setSmartArtFill(this.host.doc, src, next, selectedSmartArtNodeIndex ?? undefined)
+          : setDrawingFill(this.host.doc, src, next);
+        if (changed) {
+          this.host.rerender();
+          reselect();
+        }
+      });
+      return true;
+    }
+    if (command === "outline" || command === "lineStyle") {
+      if ((command === "outline" && context.kind !== "shape") || (command === "lineStyle" && context.kind !== "line")) return false;
+      const style = drawingLineStyle(src);
+      if (!style) return false;
+      const title = command === "lineStyle" ? "Line style" : "Outline";
+      void this.askLineStyle({
+        color: style.color,
+        width: style.width,
+        style: style.dash,
+      }, title).then((next) => {
+        if (!next) return;
+        this.host.history?.checkpoint();
+        if (setDrawingLineStyle(this.host.doc, src, next.color, next.width, next.style)) {
+          this.host.rerender();
+          reselect();
+        }
+      });
+      return true;
+    }
+    if (command === "reset3d") {
+      if (context.kind !== "model3d") return false;
+      this.host.history?.checkpoint();
+      if (!setModel3DRotation(this.host.doc, src, { x: 0, y: 0, z: 0 })) return false;
+      this.host.rerender(undefined, "local");
+      reselect();
+      return true;
+    }
+    return false;
+  }
+
+  /** Whether Layout's contextual object commands currently have a target. */
+  hasSelectedObject(): boolean {
+    return this.selectedImage !== null || this.selectedInkGroup !== null;
+  }
+
+  private notifyObjectSelection(): void {
+    document.dispatchEvent(new CustomEvent("dxw-object-selection", { detail: this.hasSelectedObject() }));
+  }
+
+  // ── Prompts ─────────────────────────────────────────────────────────────────
+  // Each defers to the host's provider when one is supplied (so a host can render
+  // these with its own UI toolkit) and otherwise uses the built-in dialog.
+
+  private askText(options: TextInputDialogOptions): Promise<string | null> {
+    const provider = this.host.dialogs?.text;
+    return provider ? provider(options) : requestTextInputDialog(this.host.container, options);
+  }
+
+  private askNumberPair(options: NumberPairDialogOptions): Promise<NumberPairDialogValue | null> {
+    const provider = this.host.dialogs?.numberPair;
+    return provider ? provider(options) : requestNumberPairDialog(this.host.container, options);
+  }
+
+  private askColor(options: ColorDialogOptions): Promise<string | null | undefined> {
+    const provider = this.host.dialogs?.color;
+    return provider ? provider(options) : requestColorDialog(this.host.container, options);
+  }
+
+  private askLineStyle(value: LineStyleDialogValue, title: string): Promise<LineStyleDialogValue | null> {
+    const provider = this.host.dialogs?.lineStyle;
+    return provider ? provider({ ...value, title }) : requestLineStyleDialog(this.host.container, value, title);
+  }
+
+  /** Restore an object selection after a render replaced its DOM element. */
+  reselectDrawing(src: XmlElement): void {
+    this.reselectImage(src);
+  }
+
+  /** Arrange the selected image, shape, or lassoed ink like Word's Layout ribbon. */
+  arrangeSelectedObject(action: ObjectArrangeAction): boolean {
+    const group = this.selectedInkGroup;
+    const selected = this.selectedImage;
+    if (!group && !selected) return false;
+    this.host.history?.checkpoint();
+    let changed = false;
+
+    if (group) {
+      if (action.startsWith("align")) {
+        const page = group.overlay.closest(".dxw-page") as HTMLElement | null;
+        const surface = page?.firstElementChild as HTMLElement | null;
+        const pageW = parseFloat(surface?.style.width ?? "") || this.host.doc.sections[0]?.props.pageWidth || 816;
+        const pageH = parseFloat(surface?.style.height ?? "") || this.host.doc.sections[0]?.props.pageHeight || 1056;
+        const x = parseFloat(group.overlay.style.left) || 0;
+        const y = parseFloat(group.overlay.style.top) || 0;
+        const w = parseFloat(group.overlay.style.width) || 0;
+        const h = parseFloat(group.overlay.style.height) || 0;
+        const targetX = action === "alignLeft" ? 0 : action === "alignCenter" ? (pageW - w) / 2 : action === "alignRight" ? pageW - w : x;
+        const targetY = action === "alignTop" ? 0 : action === "alignMiddle" ? (pageH - h) / 2 : action === "alignBottom" ? pageH - h : y;
+        for (const src of group.sources) changed = adjustFloatingPosition(this.host.doc, src, targetX - x, targetY - y) || changed;
+      } else if (action === "bringToFront" || action === "sendToBack") {
+        for (const src of group.sources) changed = setDrawingOrder(this.host.doc, src, action === "bringToFront" ? "front" : "back") || changed;
+      }
+      if (changed) {
+        this.host.rerender(undefined, "global");
+        this.reselectInkGroup(group.sources);
+      }
+      return changed;
+    }
+
+    const src = selected!.src;
+    const rect = selected!.el.getBoundingClientRect();
+    const near = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    if (action.startsWith("align")) {
+      const page = selected!.el.closest(".dxw-page") as HTMLElement | null;
+      const surface = page?.firstElementChild as HTMLElement | null;
+      const pageW = parseFloat(surface?.style.width ?? "") || this.host.doc.sections[0]?.props.pageWidth || 816;
+      const pageH = parseFloat(surface?.style.height ?? "") || this.host.doc.sections[0]?.props.pageHeight || 1056;
+      const x = parseFloat(selected!.el.style.left) || 0;
+      const y = parseFloat(selected!.el.style.top) || 0;
+      const w = parseFloat(selected!.el.style.width) || 0;
+      const h = parseFloat(selected!.el.style.height) || 0;
+      const targetX = action === "alignLeft" ? 0 : action === "alignCenter" ? (pageW - w) / 2 : action === "alignRight" ? pageW - w : x;
+      const targetY = action === "alignTop" ? 0 : action === "alignMiddle" ? (pageH - h) / 2 : action === "alignBottom" ? pageH - h : y;
+      if (!isFloatingDrawing(src)) setImageWrap(this.host.doc, src, "square", { x: 0, y: 0 });
+      changed = setFloatingPagePosition(this.host.doc, src, targetX, targetY);
+    } else if (action === "rotateLeft" || action === "rotateRight") {
+      changed = setDrawingRotation(this.host.doc, src, drawingRotation(src) + (action === "rotateRight" ? 90 : -90));
+    } else {
+      changed = setDrawingOrder(this.host.doc, src, action === "bringToFront" ? "front" : "back");
+    }
+    if (changed) {
+      this.host.rerender(undefined, "global");
+      this.reselectImage(src, near);
+    }
+    return changed;
+  }
+
+  // ---------- clipboard ----------
+
+  /** Selection text in LOGICAL (source) order, newlines at paragraph
+   * boundaries — so copied bidi/RTL text isn't mirror-reversed. Public so a
+   * host that owns the context menu can implement Copy/Cut against it. */
+  selectionText(): string {
+    return selectionTextLogical(this.host.doc, this.getSelectionSegments());
+  }
+
+  /**
+   * Deletes the current selection as one undoable edit. The counterpart to
+   * `selectionText()` for a host-implemented Cut: read the text, write it to
+   * the clipboard, then call this. Returns false when nothing was selected.
+   */
+  deleteSelection(): boolean {
+    if (!this.hasSelection()) return false;
+    this.host.history?.checkpoint();
+    this.removeSelectedText();
+    this.commit();
+    return true;
+  }
+
+  private onCopy = (e: ClipboardEvent): void => {
+    const text = this.selectionText();
+    if (!text) return;
+    e.preventDefault();
+    e.clipboardData?.setData("text/plain", text);
+    const blocks = selectionClipboardBlocks(this.host.doc, this.getSelectionSegments());
+    if (blocks.length > 0) {
+      const html = clipboardBlocksHtml(blocks);
+      e.clipboardData?.setData("text/html", html);
+    } else {
+      const div = document.createElement("div");
+      div.textContent = text;
+      e.clipboardData?.setData("text/html", div.innerHTML);
+    }
+  };
+
+  private onCut = (e: ClipboardEvent): void => {
+    const text = this.selectionText();
+    if (!text) return;
+    e.preventDefault();
+    e.clipboardData?.setData("text/plain", text);
+    const blocks = selectionClipboardBlocks(this.host.doc, this.getSelectionSegments());
+    if (blocks.length > 0) {
+      const html = clipboardBlocksHtml(blocks);
+      e.clipboardData?.setData("text/html", html);
+    } else {
+      const div = document.createElement("div");
+      div.textContent = text;
+      e.clipboardData?.setData("text/html", div.innerHTML);
+    }
+    this.host.history?.checkpoint();
+    this.removeSelectedText();
+    this.commit();
+  };
+
+  private onPaste = (e: ClipboardEvent): void => {
+    const text = e.clipboardData?.getData("text/plain");
+    if (!this.caret && !this.hasSelection()) return;
+    if (!this.suggesting) {
+      const html = e.clipboardData?.getData("text/html") ?? "";
+      const sp = this.host.doc.sections[0]?.props;
+      const width = sp ? sp.pageWidth - sp.marginLeft - sp.marginRight : 624;
+      const blocks = htmlClipboardBlocks(html, width);
+      if (blocks.length > 0) {
+        e.preventDefault();
+        this.pasteBlocks(blocks, html.length > 50_000 || blocks.length > 200);
+        return;
+      }
+    }
+    if (!text) return;
+    e.preventDefault();
+    this.pasteText(text);
+  };
+
+  /** Insert clipboard text at the caret. Newlines split into paragraph breaks;
+   * both text and the new marks route through the suggesting-aware cores so
+   * paste in suggesting mode records w:ins. One checkpoint + one commit. */
+  private pasteText(text: string): void {
+    const hadSelection = this.hasSelection();
+    this.host.history?.checkpoint();
+    if (hadSelection) this.removeSelectedText();
+    if (!this.caret) return;
+    const chunks = text.replace(/\r\n?/g, "\n").split("\n");
+    const large = text.length > 50_000 || chunks.length > 200;
+    if (!this.suggesting && chunks.length > 1) {
+      this.insertPlainTextParagraphs(chunks);
+      this.commit(false, large ? "background" : "global");
+      return;
+    }
+    for (let i = 0; i < chunks.length; i++) {
+      if (i > 0) this.splitParagraphCore();
+      if (!this.caret) break;
+      if (chunks[i]) this.insertTextCore(chunks[i]);
+    }
+    const textOnly = !hadSelection && !this.suggesting && chunks.length === 1 && !!this.caret;
+    this.commit(textOnly, large ? "background" : "local");
+  }
+
+  /** Insert a multi-paragraph plain-text paste with one tree splice. Repeating
+   * splitParagraphCore for every newline turns a large paste into thousands of
+   * full parent-tree walks and can exhaust the page before layout starts. */
+  private insertPlainTextParagraphs(chunks: string[]): void {
+    const caret = this.caret;
+    if (!caret || chunks.length < 2 || checkboxStateElement(caret.run, caret.t)) return;
+    const rEl = this.host.doc.findParentOf(caret.t);
+    if (!rEl || localName(rEl.name) !== "r") return;
+    let pEl: XmlElement | undefined = this.host.doc.findParentOf(rEl);
+    while (pEl && localName(pEl.name) !== "p") pEl = this.host.doc.findParentOf(pEl);
+    if (!pEl) return;
+    const parent = this.host.doc.findParentOf(pEl);
+    if (!parent) return;
+    const runIdx = pEl.children.indexOf(rEl);
+    const textIdx = rEl.children.indexOf(caret.t);
+    if (runIdx === -1 || textIdx === -1) return;
+
+    const w = pEl.name.includes(":") ? pEl.name.slice(0, pEl.name.indexOf(":") + 1) : "";
+    const rPr = rEl.children.find((node) => localName(node.name) === "rPr");
+    const pPr = pEl.children.find((node) => localName(node.name) === "pPr");
+    const suffix = caret.t.text.slice(caret.offset);
+    const afterRunChildren = rEl.children.slice(textIdx + 1);
+    caret.t.text = caret.t.text.slice(0, caret.offset) + chunks[0];
+    rEl.children = rEl.children.slice(0, textIdx + 1);
+
+    const makeTextRun = (value: string): { run: XmlElement; text: XmlElement } => {
+      const t = {
+        name: caret.t.name,
+        attrs: { ...caret.t.attrs, "xml:space": "preserve" },
+        text: value,
+        children: [],
+      } satisfies XmlElement;
+      return {
+        text: t,
+        run: {
+          name: rEl.name,
+          attrs: { ...rEl.attrs },
+          text: "",
+          children: [...(rPr ? [cloneXml(rPr)] : []), t],
+        },
+      };
+    };
+    const makeParagraph = (run: XmlElement): XmlElement => {
+      const newPPr = pPr ? cloneXml(pPr) : undefined;
+      if (newPPr) newPPr.children = newPPr.children.filter((node) => localName(node.name) !== "sectPr");
+      return {
+        name: pEl.name,
+        attrs: {},
+        text: "",
+        children: [...(newPPr ? [newPPr] : []), run],
+      };
+    };
+
+    const inserted: XmlElement[] = [];
+    for (let i = 1; i < chunks.length - 1; i++) inserted.push(makeParagraph(makeTextRun(chunks[i]).run));
+    const last = makeTextRun(chunks[chunks.length - 1] + suffix);
+    last.run.children.push(...afterRunChildren);
+    const moved = pEl.children.slice(runIdx + 1);
+    const finalParagraph = makeParagraph(last.run);
+    finalParagraph.children.push(...moved);
+    pEl.children = pEl.children.slice(0, runIdx + 1);
+    inserted.push(finalParagraph);
+    parent.children.splice(parent.children.indexOf(pEl) + 1, 0, ...inserted);
+    this.caret = { t: last.text, run: caret.run, offset: chunks[chunks.length - 1].length, bias: "end" };
+  }
+
+  private pasteBlocks(blocks: XmlElement[], background: boolean): void {
+    this.host.history?.checkpoint();
+    if (this.hasSelection()) this.removeSelectedText();
+    if (!this.caret) return;
+    this.splitParagraphCore();
+    if (!this.caret) return;
+    const tail = paragraphOf(this.host.doc, this.caret.t);
+    const parent = tail ? this.host.doc.findParentOf(tail) : undefined;
+    if (!tail || !parent) return;
+    const copies = blocks.map(cloneXml);
+    parent.children.splice(parent.children.indexOf(tail), 0, ...copies);
+    for (let i = copies.length - 1; i >= 0; i--) {
+      const t = lastTextOf(copies[i]);
+      if (!t) continue;
+      this.caret = { t, run: this.caret.run, offset: t.text.length, bias: "end" };
+      break;
+    }
+    this.commit(false, background ? "background" : "global");
+  }
+
+  // ---------- table drag-move and resize ----------
+
+  private suppressNextMouseUp = false;
+
+  private onGripMouseDown = (e: MouseEvent): void => {
+    const target = e.target as HTMLElement;
+    if (this.wordArtTextEditor?.input.contains(target)) return;
+    if (this.smartArtTextEditor?.input.contains(target)) return;
+    if (this.startInkGroupInteraction(e, target)) return;
+    if (this.startInkInteraction(e, target)) return;
+    if (this.startCheckboxInteraction(e, target)) return;
+    if (this.startWordArtInteraction(e, target)) return;
+    if (this.startTextboxTextInteraction(e, target)) return;
+    if (this.startImageInteraction(e, target)) return;
+    const gripEl = target.closest?.("[data-dxw-grip]") as HTMLElement | null;
+    if (!gripEl) {
+      this.beginSelectionDrag(e);
+      return;
+    }
+    const handle = this.host.getHandle();
+    const grip = handle?.grips.find((binding) => binding.el === gripEl);
+    if (!grip) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // The container receives this drag's mouseup before the document listener
+    // below. Arm the suppression now so that release is consumed, then clear
+    // it in onUp; otherwise the next real click is discarded.
+    this.suppressNextMouseUp = true;
+
+    const isCol = grip.item.axis === "col";
+    const isMove = grip.item.axis === "move";
+    const surface = grip.el.parentElement!;
+    const guide = document.createElement("div");
+    guide.style.position = "absolute";
+    guide.style.zIndex = "20";
+    guide.style.pointerEvents = "none";
+    if (isCol) {
+      guide.style.background = "#1a73e8";
+      guide.style.left = `${grip.item.x}px`;
+      guide.style.top = `${grip.item.y1}px`;
+      guide.style.width = "1.5px";
+      guide.style.height = `${grip.item.y2 - grip.item.y1}px`;
+    } else if (!isMove) {
+      guide.style.background = "#1a73e8";
+      guide.style.left = `${grip.item.x}px`;
+      guide.style.top = `${grip.item.y1}px`;
+      guide.style.width = `${(grip.item.x2 ?? grip.item.x) - grip.item.x}px`;
+      guide.style.height = "1.5px";
+    } else {
+      guide.style.left = `${grip.item.x}px`;
+      guide.style.top = `${grip.item.y1}px`;
+      guide.style.width = `${(grip.item.x2 ?? grip.item.x) - grip.item.x}px`;
+      guide.style.height = `${grip.item.y2 - grip.item.y1}px`;
+      guide.style.boxSizing = "border-box";
+      guide.style.border = "1.5px dashed #1a73e8";
+      guide.style.background = "rgba(26,115,232,.08)";
+    }
+    surface.appendChild(guide);
+
+    const zoom = this.host.zoom ?? 1;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const pages = Array.from(handle?.root.querySelectorAll<HTMLElement>(".dxw-page") ?? []);
+    const sourcePage = surface.parentElement as HTMLElement | null;
+    const sourcePageIndex = sourcePage ? pages.indexOf(sourcePage) : -1;
+    const sourceRect = surface.getBoundingClientRect();
+    const pointerOffsetX = (startX - sourceRect.left) / zoom - grip.item.x;
+    const pointerOffsetY = (startY - sourceRect.top) / zoom - grip.item.y1;
+    let dx = 0;
+    let dy = 0;
+    let targetPageIndex = sourcePageIndex;
+    let targetX = grip.item.x;
+    let targetY = grip.item.y1;
+    let pointerX = startX;
+    let pointerY = startY;
+    let scrollParent = surface.parentElement;
+    while (scrollParent) {
+      const style = getComputedStyle(scrollParent);
+      if (/(auto|scroll)/.test(style.overflowY) && scrollParent.scrollHeight > scrollParent.clientHeight) break;
+      scrollParent = scrollParent.parentElement;
+    }
+    scrollParent ??= document.scrollingElement as HTMLElement | null;
+    const updateMove = (clientX: number, clientY: number) => {
+      dx = (clientX - startX) / zoom;
+      dy = (clientY - startY) / zoom;
+      if (isMove) {
+        const width = (grip.item.x2 ?? grip.item.x) - grip.item.x;
+        const height = grip.item.y2 - grip.item.y1;
+        let targetSurface = surface;
+        let bestDistance = Infinity;
+        for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
+          const candidate = pages[pageIndex].firstElementChild as HTMLElement | null;
+          if (!candidate) continue;
+          const rect = candidate.getBoundingClientRect();
+          const distX =
+            clientX < rect.left ? rect.left - clientX : clientX > rect.right ? clientX - rect.right : 0;
+          const distY =
+            clientY < rect.top ? rect.top - clientY : clientY > rect.bottom ? clientY - rect.bottom : 0;
+          const distance = distX * distX + distY * distY;
+          if (distance >= bestDistance) continue;
+          bestDistance = distance;
+          targetSurface = candidate;
+          targetPageIndex = pageIndex;
+        }
+        const targetRect = targetSurface.getBoundingClientRect();
+        const maxX = Math.max(0, targetRect.width / zoom - width);
+        const maxY = Math.max(0, targetRect.height / zoom - height);
+        targetX = Math.max(0, Math.min((clientX - targetRect.left) / zoom - pointerOffsetX, maxX));
+        targetY = Math.max(0, Math.min((clientY - targetRect.top) / zoom - pointerOffsetY, maxY));
+        dx = targetX - grip.item.x;
+        dy = targetY - grip.item.y1;
+        if (guide.parentElement !== targetSurface) targetSurface.appendChild(guide);
+        guide.style.left = `${targetX}px`;
+        guide.style.top = `${targetY}px`;
+      } else if (isCol) {
+        guide.style.left = `${grip.item.x + dx}px`;
+      } else {
+        guide.style.top = `${grip.item.y1 + dy}px`;
+      }
+    };
+    const onMove = (me: MouseEvent) => {
+      pointerX = me.clientX;
+      pointerY = me.clientY;
+      updateMove(pointerX, pointerY);
+    };
+    let autoScrollFrame: number | undefined;
+    const autoScroll = () => {
+      if (isMove && scrollParent) {
+        const isDocumentScroll = scrollParent === document.documentElement || scrollParent === document.body;
+        const rect = isDocumentScroll ? { top: 0, bottom: window.innerHeight } : scrollParent.getBoundingClientRect();
+        const margin = 48;
+        const amount =
+          pointerY < rect.top + margin
+            ? -Math.min(28, Math.ceil(rect.top + margin - pointerY))
+            : pointerY > rect.bottom - margin
+              ? Math.min(28, Math.ceil(pointerY - (rect.bottom - margin)))
+              : 0;
+        if (amount !== 0) {
+          const before = scrollParent.scrollTop;
+          scrollParent.scrollTop += amount;
+          if (scrollParent.scrollTop !== before) updateMove(pointerX, pointerY);
+        }
+      }
+      autoScrollFrame = requestAnimationFrame(autoScroll);
+    };
+    autoScrollFrame = requestAnimationFrame(autoScroll);
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      if (autoScrollFrame !== undefined) cancelAnimationFrame(autoScrollFrame);
+      guide.remove();
+      this.suppressNextMouseUp = false;
+      const delta = isCol ? dx : dy;
+      if ((isMove ? targetPageIndex !== sourcePageIndex || Math.hypot(dx, dy) >= 1 : Math.abs(delta) >= 1)) {
+        this.host.history?.checkpoint();
+        const bodyTop = parseFloat(sourcePage?.dataset.bodyTop ?? "");
+        const preservePageStart =
+          isMove &&
+          sourcePage !== null &&
+          sourcePageIndex > 0 &&
+          Number.isFinite(bodyTop) &&
+          Math.abs(grip.item.y1 - bodyTop) <= 1;
+        const ok = isMove
+          ? moveTableTo(
+              this.host.doc,
+              grip.item.tbl,
+              targetX,
+              targetY,
+              preservePageStart,
+              targetPageIndex - sourcePageIndex,
+            )
+          : isCol
+            ? resizeTableColumn(this.host.doc, grip.item.tbl, grip.item.boundary, dx, grip.item.renderedWidths)
+            : resizeTableRow(this.host.doc, grip.item.tbl, grip.item.boundary, (grip.item.rowHeightPx ?? 0) + dy);
+        if (ok) {
+          this.host.rerender(undefined, isMove ? "global" : "local");
+          this.positionCaret();
+        }
+      }
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  };
+
+  private startInkInteraction(e: MouseEvent, target: HTMLElement): boolean {
+    if (!this.drawingTool || e.button !== 0 || this.inHeaderFooter) return false;
+    const tool = this.drawingTool;
+    const page = target.closest?.(".dxw-page") as HTMLElement | null;
+    const surface = page?.firstElementChild as HTMLElement | null;
+    if (!page || !surface || !surface.contains(target)) return false;
+    const zoom = this.host.zoom ?? 1;
+    const rect = surface.getBoundingClientRect();
+    const localY = (e.clientY - rect.top) / zoom;
+    const bodyTop = parseFloat(page.dataset.bodyTop ?? "0");
+    const bodyBottom = parseFloat(page.dataset.bodyBottom ?? "0");
+    // Keep the header/footer bands available for their double-click entry
+    // gesture even while a drawing tool is armed.
+    if (localY < bodyTop || localY > bodyBottom) return false;
+    this.deselectInkGroup();
+    if (tool.kind === "eraser") return this.startInkEraser(e, page, tool.size);
+    if (tool.kind === "lasso") return this.startInkLasso(e, page, surface);
+    e.preventDefault();
+    e.stopPropagation();
+    this.suppressNextMouseUp = true;
+    this.deselectImage();
+    this.deselectWordArt();
+    this.hideCaret();
+
+    const pointAt = (clientX: number, clientY: number) => ({
+      x: Math.max(0, Math.min((clientX - rect.left) / zoom, rect.width / zoom)),
+      y: Math.max(0, Math.min((clientY - rect.top) / zoom, rect.height / zoom)),
+    });
+    const points = [pointAt(e.clientX, e.clientY)];
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.style.cssText = "position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;z-index:20";
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    line.setAttribute("fill", "none");
+    line.setAttribute("stroke", tool.color);
+    line.setAttribute("stroke-width", String(tool.width));
+    if (tool.kind === "highlighter") line.setAttribute("stroke-opacity", "0.45");
+    line.setAttribute("stroke-linecap", "round");
+    line.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(line);
+    surface.appendChild(svg);
+    const paint = () => line.setAttribute("points", points.map((point) => `${point.x},${point.y}`).join(" "));
+    paint();
+
+    const onMove = (move: MouseEvent) => {
+      const point = pointAt(move.clientX, move.clientY);
+      const last = points[points.length - 1];
+      if (Math.hypot(point.x - last.x, point.y - last.y) < 1) return;
+      points.push(point);
+      paint();
+    };
+    const onUp = (up: MouseEvent) => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      this.suppressNextMouseUp = false;
+      svg.remove();
+      const finalPoint = pointAt(up.clientX, up.clientY);
+      const last = points[points.length - 1];
+      if (Math.hypot(finalPoint.x - last.x, finalPoint.y - last.y) >= 1) points.push(finalPoint);
+      if (points.length < 2) return;
+      const anchor = this.nearestCaret(e.clientX, e.clientY, "body") ?? this.nearestCaret(up.clientX, up.clientY, "body");
+      if (!anchor) return;
+      const paragraph = paragraphOf(this.host.doc, anchor.t);
+      const dirtyBlock = topLevelBlockOf(this.host.doc, anchor.t) ?? paragraph ?? undefined;
+      this.host.history?.checkpoint();
+      if (insertInkAt(this.host.doc, anchor.t, points, tool.color, tool.width, tool.kind === "highlighter" ? 0.45 : 1, false)) {
+        const reparsed = paragraph ? this.host.doc.reparseBodyParagraph(paragraph) : null;
+        if (reparsed) {
+          invalidateParagraphSignature(paragraph!);
+          this.host.rerender(dirtyBlock, "local", anchor.t);
+        } else {
+          this.host.doc.refresh();
+          this.host.rerender(undefined, "global");
+        }
+      }
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    return true;
+  }
+
+  private startInkLasso(e: MouseEvent, page: HTMLElement, surface: HTMLElement): boolean {
+    e.preventDefault();
+    e.stopPropagation();
+    this.suppressNextMouseUp = true;
+    this.deselectImage();
+    this.deselectWordArt();
+    this.hideCaret();
+
+    const zoom = this.host.zoom ?? 1;
+    const rect = surface.getBoundingClientRect();
+    const pointAt = (clientX: number, clientY: number) => ({
+      x: Math.max(0, Math.min((clientX - rect.left) / zoom, rect.width / zoom)),
+      y: Math.max(0, Math.min((clientY - rect.top) / zoom, rect.height / zoom)),
+    });
+    const points = [pointAt(e.clientX, e.clientY)];
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.style.cssText = "position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;z-index:20";
+    const polygon = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+    polygon.setAttribute("fill", "rgba(26,115,232,.08)");
+    polygon.setAttribute("stroke", "#1a73e8");
+    polygon.setAttribute("stroke-width", "1.5");
+    polygon.setAttribute("stroke-dasharray", "5 4");
+    svg.appendChild(polygon);
+    surface.appendChild(svg);
+    const paint = () => polygon.setAttribute("points", points.map((point) => `${point.x},${point.y}`).join(" "));
+    paint();
+    const onMove = (move: MouseEvent) => {
+      const point = pointAt(move.clientX, move.clientY);
+      const last = points[points.length - 1];
+      if (Math.hypot(point.x - last.x, point.y - last.y) < 2) return;
+      points.push(point);
+      paint();
+    };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      this.suppressNextMouseUp = false;
+      svg.remove();
+      this.setDrawingTool(null);
+      const selected = points.length >= 3
+        ? (this.host.getHandle()?.drawings ?? []).filter((binding) =>
+            binding.item.ink &&
+            binding.el.closest(".dxw-page") === page &&
+            pointInPolygon({
+              x: binding.item.x + binding.item.width / 2,
+              y: binding.item.y + binding.item.height / 2,
+            }, points),
+          )
+        : [];
+      if (selected.length > 0) this.selectInkGroup(selected);
+      else this.focusText();
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    return true;
+  }
+
+  private startInkEraser(e: MouseEvent, page: HTMLElement, size: number): boolean {
+    e.preventDefault();
+    e.stopPropagation();
+    this.suppressNextMouseUp = true;
+    this.deselectImage();
+    this.deselectWordArt();
+    this.hideCaret();
+
+    const erased = new Set<XmlElement>();
+    const radius = Math.max(size, 4) / 2;
+    const mark = (clientX: number, clientY: number) => {
+      for (const binding of this.host.getHandle()?.drawings ?? []) {
+        if (!binding.item.ink || binding.el.closest(".dxw-page") !== page) continue;
+        const rect = binding.el.getBoundingClientRect();
+        if (
+          clientX >= rect.left - radius && clientX <= rect.right + radius &&
+          clientY >= rect.top - radius && clientY <= rect.bottom + radius
+        ) {
+          erased.add(binding.item.src);
+          binding.el.style.outline = "2px solid rgba(220, 38, 38, .65)";
+        }
+      }
+    };
+    mark(e.clientX, e.clientY);
+    const onMove = (move: MouseEvent) => mark(move.clientX, move.clientY);
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      this.suppressNextMouseUp = false;
+      if (erased.size === 0) return;
+      this.host.history?.checkpoint();
+      let changed = false;
+      for (const src of erased) changed = removeDrawingRun(this.host.doc, src) || changed;
+      if (changed) {
+        this.host.doc.refresh();
+        this.host.rerender(undefined, "global");
+      }
+      this.focusText();
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    return true;
+  }
+
+  /** Track a potential drag-selection from a text mousedown. */
+  private beginSelectionDrag(e: MouseEvent): void {
+    if (e.button !== 0) return;
+    const anchor = this.caretFromPoint(e.clientX, e.clientY) ?? this.nearestCaret(e.clientX, e.clientY);
+    if (!anchor) return;
+    // Respect the header/footer gate for selection too, in both directions:
+    // no selecting hf text from body mode, no selecting dimmed body text
+    // while editing a header/footer.
+    if (!this.inActiveRegion(anchor.t)) return;
+    let dragging = false;
+    // Coalesce mousemoves to one update per frame — hit-testing and
+    // repainting on every event lags badly on large documents.
+    let raf = 0;
+    let lastX = 0;
+    let lastY = 0;
+    const update = () => {
+      raf = 0;
+      const focus = this.caretFromPoint(lastX, lastY) ?? this.nearestCaret(lastX, lastY);
+      if (!focus) return;
+      // The selection never crosses the body/header-footer boundary: a drag
+      // from body text that wanders over a footer keeps its last valid
+      // focus instead of grabbing (and exposing to deletion) hf content.
+      if (!this.inActiveRegion(focus.t)) return;
+      if (!dragging && (focus.t !== anchor.t || focus.offset !== anchor.offset)) {
+        dragging = true;
+        this.dragSelecting = true;
+      }
+      if (dragging) {
+        this.hideCaret();
+        this.selectedAll = false;
+        this.selection = {
+          anchor: { t: anchor.t, offset: anchor.offset },
+          focus: { t: focus.t, offset: focus.offset },
+        };
+        this.paintSelection();
+      }
+    };
+    const onMove = (me: MouseEvent) => {
+      lastX = me.clientX;
+      lastY = me.clientY;
+      if (!raf) raf = requestAnimationFrame(update);
+    };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      // Apply the final pointer position so the selection never trails it.
+      if (raf) {
+        cancelAnimationFrame(raf);
+        update();
+      }
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  }
+
+  /** Select the whole paragraph containing the caret (triple-click). */
+  private selectParagraphAt(caret: Caret): void {
+    const pEl = paragraphOf(this.host.doc, caret.t);
+    if (!pEl) return;
+    const first = firstTextOf(pEl);
+    const last = lastTextOf(pEl);
+    if (!first || !last) return;
+    this.hideCaret();
+    this.selectedAll = false;
+    this.selection = {
+      anchor: { t: first, offset: 0 },
+      focus: { t: last, offset: last.text.length },
+    };
+    this.paintSelection();
+    this.notifySelection();
+  }
+
+  /** Manual word selection on double-click (native selection is disabled). */
+  private selectWordAt(caret: Caret): void {
+    const text = caret.t.text;
+    let s = caret.offset;
+    let e = caret.offset;
+    const isWord = (ch: string) => /[^\s]/.test(ch);
+    while (s > 0 && isWord(text[s - 1])) s--;
+    while (e < text.length && isWord(text[e])) e++;
+    if (e > s) {
+      this.hideCaret();
+      this.selectedAll = false;
+      this.selection = { anchor: { t: caret.t, offset: s }, focus: { t: caret.t, offset: e } };
+      this.paintSelection();
+      this.notifySelection();
+    }
+  }
+
+  /** First footnote source w:t of note `id` (document order), or null. */
+  private noteFirstT(id: number): XmlElement | null {
+    const scan = (blocks: ReturnType<DocxDocument["footnotes"]["get"]> | undefined): XmlElement | null => {
+      for (const b of blocks ?? []) {
+        if (b.type === "paragraph") {
+          for (const c of b.children) {
+            for (const r of c.type === "run" ? [c] : c.runs) {
+              for (const rc of r.content) if (rc.kind === "text" && rc.srcT) return rc.srcT;
+            }
+          }
+        } else {
+          for (const row of b.rows) for (const cell of row.cells) {
+            const f = scan(cell.blocks);
+            if (f) return f;
+          }
+        }
+      }
+      return null;
+    };
+    return scan(this.host.doc.footnotes.get(id));
+  }
+
+  /** Double-click-a-reference navigation: place the caret at the start of
+   * footnote `id`'s content and scroll it into view. */
+  private jumpToFootnote(id: number): boolean {
+    const t = this.noteFirstT(id);
+    if (!t) return false;
+    const b = this.host.getHandle()?.bindings.find((bd) => bd.item.src?.t === t);
+    if (!b?.item.src) return false;
+    this.inHeaderFooter = false;
+    this.hfPage = null;
+    this.clearSelection();
+    this.caret = { t, run: b.item.src.run, offset: 0 };
+    this.positionCaret();
+    this.focusText();
+    this.caretEl.scrollIntoView({ block: "center" });
+    return true;
+  }
+
+  // ---------- drop-position indicator ----------
+
+  private dropIndicator: HTMLElement | null = null;
+  private dropIndicatorRaf = 0;
+
+  /** Blue insertion bar at the caret position nearest (x, y), like Docs.
+   * Coalesced to one hit-test per frame — dragover fires per pointer event. */
+  private showDropIndicator(x: number, y: number): void {
+    this.dropIndicatorX = x;
+    this.dropIndicatorY = y;
+    if (this.dropIndicatorRaf) return;
+    this.dropIndicatorRaf = requestAnimationFrame(() => {
+      this.dropIndicatorRaf = 0;
+      this.placeDropIndicator(this.dropIndicatorX, this.dropIndicatorY);
+    });
+  }
+
+  private dropIndicatorX = 0;
+  private dropIndicatorY = 0;
+
+  private placeDropIndicator(x: number, y: number): void {
+    const dest = this.caretFromPoint(x, y) ?? this.nearestCaret(x, y);
+    const handle = this.host.getHandle();
+    if (!dest || !handle) {
+      this.hideDropIndicator();
+      return;
+    }
+    const binding = handle.bindings.find((b) => {
+      const src = b.item.src;
+      return src?.t === dest.t && dest.offset >= src.offset && dest.offset <= src.offset + b.item.text.length;
+    });
+    if (!binding) {
+      this.hideDropIndicator();
+      return;
+    }
+    const surface = binding.el.parentElement!;
+    let px = binding.item.x;
+    const textNode = deepTextNode(binding.el);
+    if (textNode) {
+      try {
+        const rg = document.createRange();
+        rg.setStart(textNode, Math.min(dest.offset - binding.item.src!.offset, binding.item.text.length));
+        rg.collapse(true);
+        const zoom = this.host.zoom ?? 1;
+        px = (rg.getBoundingClientRect().left - surface.getBoundingClientRect().left) / zoom;
+      } catch {
+        /* fall back to span start */
+      }
+    }
+    if (!this.dropIndicator) {
+      this.dropIndicator = document.createElement("div");
+      this.dropIndicator.style.cssText =
+        "position:absolute;width:2.5px;background:#1a73e8;border-radius:1px;pointer-events:none;z-index:30;";
+    }
+    if (this.dropIndicator.parentElement !== surface) surface.appendChild(this.dropIndicator);
+    this.dropIndicator.style.left = `${px - 1}px`;
+    this.dropIndicator.style.top = `${binding.item.lineTop}px`;
+    this.dropIndicator.style.height = `${binding.item.lineHeight}px`;
+  }
+
+  private hideDropIndicator(): void {
+    if (this.dropIndicatorRaf) {
+      cancelAnimationFrame(this.dropIndicatorRaf);
+      this.dropIndicatorRaf = 0;
+    }
+    this.dropIndicator?.remove();
+    this.dropIndicator = null;
+  }
+
+  // ---------- OS drag-and-drop images ----------
+
+  private onDragOver = (e: DragEvent): void => {
+    if (e.dataTransfer?.types.includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      this.showDropIndicator(e.clientX, e.clientY);
+    }
+  };
+
+  private onDrop = (e: DragEvent): void => {
+    this.hideDropIndicator();
+    const file = Array.from(e.dataTransfer?.files ?? []).find((f) => f.type.startsWith("image/"));
+    if (!file) return;
+    e.preventDefault();
+    const dest = this.caretFromPoint(e.clientX, e.clientY) ?? this.nearestCaret(e.clientX, e.clientY);
+    if (!dest) return;
+    const dropX = this.surfaceX(e.clientX, e.clientY);
+    void (async () => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const bmp = await createImageBitmap(new Blob([bytes.buffer as ArrayBuffer], { type: file.type }));
+      const sp = this.host.doc.sections[0]?.props;
+      const maxW = sp ? sp.pageWidth - sp.marginLeft - sp.marginRight : 624;
+      const scale = Math.min(1, maxW / bmp.width);
+      const ext = (file.type.split("/")[1] ?? "png").replace("jpeg", "jpg") === "jpg" ? "jpeg" : (file.type.split("/")[1] ?? "png");
+      this.host.history?.checkpoint();
+      const relId = this.host.doc.addImageResource(bytes, ext);
+      const w = bmp.width * scale;
+      const h = bmp.height * scale;
+      const drawing = insertImageAt(this.host.doc, dest.t, relId, w, h);
+      if (drawing) {
+        this.floatIfClipped(drawing, dest.t, h, dropX !== null ? dropX - w / 2 : null);
+        this.host.rerender();
+      }
+      bmp.close();
+    })();
+  };
+
+  /**
+   * Move a floating image by (dx, dy) client px. Like Word, the anchor
+   * follows the drag: the image is re-anchored to the first paragraph whose
+   * lines it now overlaps, so the wrap exclusion covers every affected line
+   * (one-pass layout cannot wrap lines laid out before the anchor).
+   */
+  private moveFloatingDrawing(binding: ImageBinding | DrawingBinding, dxClient: number, dyClient: number): boolean {
+    const doc = this.host.doc;
+    const src = binding.item.src;
+    if (!src) return false;
+    const zoom = this.host.zoom ?? 1;
+    const r = binding.el.getBoundingClientRect();
+    const newLeftClient = r.left + dxClient;
+    const newTopClient = r.top + dyClient;
+    let pageEl = (document.elementFromPoint(newLeftClient + r.width / 2, newTopClient + r.height / 2) as HTMLElement | null)
+      ?.closest(".dxw-page") as HTMLElement | null;
+    if (!pageEl) {
+      // Center released in the page gap / past a page edge: use the nearest
+      // page so the drop still lands somewhere reachable (Word clamps drags
+      // to the page — an image parked past the edge would render clipped or
+      // fully invisible and become undraggable).
+      let bestD = Infinity;
+      for (const p of Array.from(this.host.getHandle()?.root.querySelectorAll<HTMLElement>(".dxw-page") ?? [])) {
+        const pr = p.getBoundingClientRect();
+        const cx = newLeftClient + r.width / 2;
+        const cy = newTopClient + r.height / 2;
+        const dx = cx < pr.left ? pr.left - cx : cx > pr.right ? cx - pr.right : 0;
+        const dy = cy < pr.top ? pr.top - cy : cy > pr.bottom ? cy - pr.bottom : 0;
+        const d = dx * dx + dy * dy;
+        if (d < bestD) {
+          bestD = d;
+          pageEl = p;
+        }
+      }
+    }
+    const surface = pageEl?.firstElementChild as HTMLElement | null;
+    const handle = this.host.getHandle();
+    if (surface && handle) {
+      const sourcePage = binding.el.closest(".dxw-page");
+      const srect = surface.getBoundingClientRect();
+      const pw = srect.width / zoom;
+      const ph = srect.height / zoom;
+      const h = binding.item.height;
+      const w = binding.item.width;
+      // Clamp fully onto the page (Word never lets a drag strand an object
+      // outside the sheet).
+      const x = Math.max(0, Math.min((newLeftClient - srect.left) / zoom, pw - w));
+      const y = Math.max(0, Math.min((newTopClient - srect.top) / zoom, ph - h));
+      // Anchor to the first line the image now overlaps; when it lands in
+      // empty space, to the nearest line above (or below, at a page top) so
+      // the anchor still lives on the drop page. Candidates come only from
+      // the image's OWN region: a body float dropped over the footer stays
+      // anchored in the body, an hf-anchored float stays in its part —
+      // crossing parts dangles the picture's part-scoped r:embed rel.
+      const imgRegion = this.regionOf(src);
+      const isInsideMovingDrawing = (target: XmlElement): boolean => {
+        for (let cur: XmlElement | undefined = target; cur; cur = doc.findParentOf(cur)) {
+          if (cur === src) return true;
+        }
+        return false;
+      };
+      const isBodyStoryText = (target: XmlElement): boolean => {
+        for (let cur: XmlElement | undefined = target; cur; cur = doc.findParentOf(cur)) {
+          const name = localName(cur.name);
+          if (name === "drawing" || name === "pict" || name === "txbxContent") return false;
+          if (name === "body") return true;
+        }
+        return false;
+      };
+      const crossedBodyPage = imgRegion === "body" && sourcePage !== pageEl;
+      let first: TextBinding | null = null;
+      let above: TextBinding | null = null;
+      let below: TextBinding | null = null;
+      for (const b of handle.bindings) {
+        if (!b.item.src?.t) continue;
+        if (b.el.closest(".dxw-page") !== pageEl) continue;
+        const targetT = b.item.src.t as XmlElement;
+        if (this.regionOf(targetT) !== imgRegion) continue;
+        if (isInsideMovingDrawing(targetT)) continue;
+        if (crossedBodyPage && !isBodyStoryText(targetT)) continue;
+        if (b.item.lineTop + b.item.lineHeight > y && b.item.lineTop < y + h) {
+          if (!first || b.item.lineTop < first.item.lineTop) first = b;
+        } else if (b.item.lineTop + b.item.lineHeight <= y) {
+          if (!above || b.item.lineTop > above.item.lineTop) above = b;
+        } else if (!below || b.item.lineTop < below.item.lineTop) {
+          below = b;
+        }
+      }
+      first = first ?? above ?? below;
+      if (first?.item.src?.t) {
+        const destT = first.item.src.t as XmlElement;
+        const pEl = paragraphOf(doc, destT);
+        let paraTop = first.item.lineTop;
+        if (pEl) {
+          for (const b of handle.bindings) {
+            if (!b.item.src?.t || b.el.closest(".dxw-page") !== pageEl) continue;
+            if (paragraphOf(doc, b.item.src.t as XmlElement) === pEl) {
+              paraTop = Math.min(paraTop, b.item.lineTop);
+            }
+          }
+        }
+        const sp = doc.sections[0]?.props;
+        const moved = moveDrawingTo(doc, src, destT); // no-op when already anchored there
+        if (crossedBodyPage && !moved) return false;
+        return setFloatingPosition(doc, src, Math.max(0, x - (sp?.marginLeft ?? 96)), y - paraTop);
+      }
+    }
+    // No text under the new position (or off-page): plain offset nudge.
+    return adjustFloatingPosition(doc, src, dxClient / zoom, dyClient / zoom);
+  }
+
+  /** Layout-px x of a client point on its page surface, or null off-page. */
+  private surfaceX(clientX: number, clientY: number): number | null {
+    const pageEl = (document.elementFromPoint(clientX, clientY) as HTMLElement | null)?.closest(".dxw-page");
+    const surface = pageEl?.firstElementChild as HTMLElement | null;
+    if (!surface) return null;
+    const zoom = this.host.zoom ?? 1;
+    return (clientX - surface.getBoundingClientRect().left) / zoom;
+  }
+
+  /**
+   * Word clips content taller than an "exact"-spaced line, so an image that
+   * can't fit its destination line is converted to a floating image with
+   * square wrap instead of being left inline (pleading paper, line grids).
+   * xPx is the desired left edge in page coordinates (null → left margin).
+   */
+  private floatIfClipped(drawingEl: XmlElement, destT: XmlElement, heightPx: number, xPx: number | null): boolean {
+    const exact = exactLineHeightAt(this.host.doc, destT);
+    if (exact === null || heightPx <= exact + 0.5) return false;
+    const sp = this.host.doc.sections[0]?.props;
+    const marginLeft = sp?.marginLeft ?? 96;
+    const x = Math.max(0, (xPx ?? marginLeft) - marginLeft);
+    return setImageWrap(this.host.doc, drawingEl, "square", { x, y: 0 });
+  }
+
+  // ---------- ink group selection ----------
+
+  private selectedInkGroup: { sources: XmlElement[]; bindings: DrawingBinding[]; overlay: HTMLDivElement } | null = null;
+
+  private deselectInkGroup(): void {
+    const changed = this.selectedInkGroup !== null;
+    this.selectedInkGroup?.overlay.remove();
+    this.selectedInkGroup = null;
+    if (changed) this.notifyObjectSelection();
+  }
+
+  private selectInkGroup(bindings: DrawingBinding[]): void {
+    this.deselectInkGroup();
+    this.deselectImage();
+    this.deselectWordArt();
+    const surface = bindings[0]?.el.parentElement;
+    if (!surface) return;
+    const sources = [...new Set(bindings.map((binding) => binding.item.src))];
+    const left = Math.min(...bindings.map((binding) => binding.item.x));
+    const top = Math.min(...bindings.map((binding) => binding.item.y));
+    const right = Math.max(...bindings.map((binding) => binding.item.x + binding.item.width));
+    const bottom = Math.max(...bindings.map((binding) => binding.item.y + binding.item.height));
+    const overlay = document.createElement("div");
+    overlay.dataset.dxwInkSelection = "1";
+    overlay.style.cssText =
+      `position:absolute;left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px;` +
+      "border:1.5px dashed #1a73e8;background:rgba(26,115,232,.04);box-sizing:border-box;" +
+      "cursor:move;z-index:9;";
+    surface.appendChild(overlay);
+    this.selectedInkGroup = { sources, bindings, overlay };
+    this.notifyObjectSelection();
+    this.hideCaret();
+    this.focusText();
+  }
+
+  private reselectInkGroup(sources: XmlElement[]): void {
+    const sourceSet = new Set(sources);
+    const bindings = (this.host.getHandle()?.drawings ?? []).filter((binding) => binding.item.ink && sourceSet.has(binding.item.src));
+    if (bindings.length > 0) this.selectInkGroup(bindings);
+    else this.deselectInkGroup();
+  }
+
+  private deleteSelectedInkGroup(): void {
+    const selected = this.selectedInkGroup;
+    if (!selected) return;
+    this.host.history?.checkpoint();
+    this.deselectInkGroup();
+    let changed = false;
+    for (const src of selected.sources) changed = removeDrawingRun(this.host.doc, src) || changed;
+    if (changed) {
+      this.host.doc.refresh();
+      this.host.rerender(undefined, "global");
+    }
+    this.focusText();
+  }
+
+  private startInkGroupInteraction(e: MouseEvent, target: HTMLElement): boolean {
+    const selected = this.selectedInkGroup;
+    const overlay = target.closest?.("[data-dxw-ink-selection]") as HTMLElement | null;
+    if (!selected || overlay !== selected.overlay || e.button !== 0) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    this.suppressNextMouseUp = true;
+    const zoom = this.host.zoom ?? 1;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const left0 = parseFloat(overlay.style.left);
+    const top0 = parseFloat(overlay.style.top);
+    const surface = overlay.parentElement!;
+    const maxX = Math.max(0, parseFloat(surface.style.width) - parseFloat(overlay.style.width));
+    const maxY = Math.max(0, parseFloat(surface.style.height) - parseFloat(overlay.style.height));
+    let dx = 0;
+    let dy = 0;
+    const onMove = (move: MouseEvent) => {
+      dx = Math.max(-left0, Math.min((move.clientX - startX) / zoom, maxX - left0));
+      dy = Math.max(-top0, Math.min((move.clientY - startY) / zoom, maxY - top0));
+      overlay.style.left = `${left0 + dx}px`;
+      overlay.style.top = `${top0 + dy}px`;
+    };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      this.suppressNextMouseUp = false;
+      if (Math.hypot(dx, dy) < 1) return;
+      this.host.history?.checkpoint();
+      let changed = false;
+      for (const src of selected.sources) changed = adjustFloatingPosition(this.host.doc, src, dx, dy) || changed;
+      if (changed) {
+        this.host.rerender(undefined, "global");
+        this.reselectInkGroup(selected.sources);
+      }
+      this.focusText();
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    return true;
+  }
+
+  // ---------- images: select, resize, drag-move ----------
+
+  private selectedImage: { el: HTMLElement; src: XmlElement; kind: "image" | "drawing" } | null = null;
+  private selectedSmartArtNodeIndex: number | null = null;
+  private imageOverlay: HTMLDivElement | null = null;
+  private imageToolbar: HTMLDivElement | null = null;
+  private wordArtTextEditor: { input: HTMLInputElement; finish: (commit: boolean, reselect: boolean) => void } | null = null;
+  private smartArtTextEditor: { input: HTMLInputElement; finish: (commit: boolean, reselect: boolean) => void } | null = null;
+
+  private model3DBinding(target: EventTarget | null): ImageBinding | undefined {
+    const viewer = (target as HTMLElement | null)?.closest?.("[data-dxw-model3d-viewer]");
+    return viewer
+      ? this.host.getHandle()?.images.find((binding) => binding.el.contains(viewer))
+      : undefined;
+  }
+
+  /** First press selects a model; subsequent drags belong to its 3D viewport. */
+  private onModel3DPointerDown = (event: PointerEvent): void => {
+    const binding = this.model3DBinding(event.target);
+    const src = binding?.item.src;
+    if (!binding || !src || this.selectedImage?.src === src) return;
+    if ((this.regionOf(src) === "hf") !== this.inHeaderFooter) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.selectImage(binding.el, src, binding.item);
+  };
+
+  private onModel3DRotate = (event: Event): void => {
+    const binding = this.model3DBinding(event.target);
+    const src = binding?.item.src;
+    const detail = (event as CustomEvent<Model3DRotation>).detail;
+    if (!binding || !src || !detail || ![detail.x, detail.y, detail.z].every(Number.isFinite)) return;
+    event.stopPropagation();
+    const rect = binding.el.getBoundingClientRect();
+    const near = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    this.host.history?.checkpoint();
+    if (setModel3DRotation(this.host.doc, src, detail)) {
+      this.host.rerender(undefined, "local");
+      this.reselectImage(src, near);
+    }
+  };
+
+  /** First click selects a text box as an object; the second click edits only
+   * its story, even when the source shape lives in a header part. */
+  private startTextboxTextInteraction(e: MouseEvent, target: HTMLElement): boolean {
+    if (e.button !== 0) return false;
+    const textEl = target.closest?.("[data-dxw-textbox-story]") as HTMLElement | null;
+    if (!textEl) return false;
+    const handle = this.host.getHandle();
+    const text = handle?.bindings.find((binding) => binding.el === textEl);
+    const src = text?.item.textboxStory;
+    if (!src) return false;
+    if (this.textboxStory === src) {
+      if (e.detail < 2) return false;
+      e.preventDefault();
+      e.stopPropagation();
+      this.suppressNextMouseUp = true;
+      return true;
+    }
+    const surface = textEl.parentElement;
+    const drawing = handle?.drawings.find(
+      (binding) => binding.item.src === src && binding.el.parentElement === surface,
+    );
+    if (!drawing) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    this.suppressNextMouseUp = true;
+    if (e.detail >= 2 || this.selectedImage?.src === src) this.enterTextboxStory(src, e.clientX, e.clientY);
+    else this.selectImage(drawing.el, src, undefined, "drawing");
+    return true;
+  }
+
+  private deselectImage(): void {
+    const changed = this.selectedImage !== null;
+    this.wordArtTextEditor?.finish(true, false);
+    this.smartArtTextEditor?.finish(true, false);
+    this.imageOverlay?.remove();
+    this.imageToolbar?.remove();
+    this.imageOverlay = null;
+    this.imageToolbar = null;
+    this.selectedImage = null;
+    this.selectedSmartArtNodeIndex = null;
+    if (changed) this.notifyObjectSelection();
+  }
+
+  /** Re-select the same drawing after a re-render replaced its element.
+   * A header/footer drawing paints one instance per page from the same src;
+   * `near` (client px) picks the instance the user is actually working on
+   * instead of the first page's copy. */
+  private reselectImage(
+    src: XmlElement,
+    near?: { x: number; y: number },
+    smartArtNodeIndex: number | null = this.selectedSmartArtNodeIndex,
+  ): void {
+    const handle = this.host.getHandle();
+    if (!handle) return;
+    const img = nearestInstance(handle.images.filter((b) => b.item.src === src), near);
+    if (img) {
+      this.selectImage(img.el, src, img.item);
+      return;
+    }
+    const drw = nearestInstance(handle.drawings.filter((b) => b.item.src === src), near);
+    if (drw) this.selectImage(drw.el, src, undefined, "drawing", smartArtNodeIndex);
+  }
+
+  /** Word-style handle set: corners resize aspect-locked, edges stretch. */
+  private static readonly HANDLE_DIRS: [string, number, number][] = [
+    ["nw", 0, 0],
+    ["n", 0.5, 0],
+    ["ne", 1, 0],
+    ["e", 1, 0.5],
+    ["se", 1, 1],
+    ["s", 0.5, 1],
+    ["sw", 0, 1],
+    ["w", 0, 0.5],
+  ];
+
+  private static handleCursor(dir: string): string {
+    if (dir === "nw" || dir === "se") return "nwse-resize";
+    if (dir === "ne" || dir === "sw") return "nesw-resize";
+    if (dir === "n" || dir === "s") return "ns-resize";
+    return "ew-resize";
+  }
+
+  private selectImage(
+    el: HTMLElement,
+    src: XmlElement,
+    _item?: { x: number; y: number },
+    kind: "image" | "drawing" = "image",
+    smartArtNodeIndex: number | null = null,
+  ): void {
+    this.deselectInkGroup();
+    this.deselectImage();
+    this.hideCaret();
+    this.selectedImage = { el, src, kind };
+    this.selectedSmartArtNodeIndex = smartArtNodeIndex;
+    const overlay = document.createElement("div");
+    overlay.dataset.dxwObjectSelection = "1";
+    overlay.style.position = "absolute";
+    overlay.style.left = el.style.left;
+    overlay.style.top = el.style.top;
+    overlay.style.width = el.style.width;
+    overlay.style.height = el.style.height;
+    overlay.style.transform = el.style.transform;
+    overlay.style.transformOrigin = el.style.transformOrigin;
+    overlay.style.border = "1.5px solid #1a73e8";
+    overlay.style.boxSizing = "border-box";
+    overlay.style.pointerEvents = "none";
+    overlay.style.zIndex = "2147483647";
+    if (smartArtNodeIndex !== null) {
+      const node = this.host.getHandle()?.drawings
+        .find((binding) => binding.item.src === src && binding.el === el)
+        ?.item.smartArtNodes?.find((candidate) => candidate.index === smartArtNodeIndex);
+      if (node) {
+        const nodeOutline = document.createElement("div");
+        nodeOutline.dataset.dxwSmartArtNodeSelection = String(node.index);
+        nodeOutline.style.cssText =
+          `position:absolute;left:${node.x}px;top:${node.y}px;width:${node.width}px;height:${node.height}px;` +
+          "box-sizing:border-box;border:2px solid #1a73e8;border-radius:3px;background:rgba(26,115,232,.08);";
+        overlay.appendChild(nodeOutline);
+      }
+    }
+    const line = kind === "drawing" && isDrawingLine(src);
+    if (line) {
+      const move = document.createElement("div");
+      move.dataset.dxwObjectMove = "1";
+      move.title = "Drag to move line";
+      move.style.cssText =
+        "position:absolute;left:5px;right:5px;top:calc(50% - 7px);height:14px;" +
+        "pointer-events:auto;cursor:move;";
+      overlay.appendChild(move);
+    }
+    for (const [dir, fx, fy] of DocxEditor.HANDLE_DIRS) {
+      if (line && dir !== "e" && dir !== "w") continue;
+      const h = document.createElement("div");
+      const corner = dir.length === 2;
+      h.style.cssText =
+        `position:absolute;width:9px;height:9px;background:#fff;border:1.5px solid #1a73e8;` +
+        `box-sizing:border-box;border-radius:${corner ? "50%" : "2px"};pointer-events:auto;` +
+        `left:calc(${fx * 100}% - 5px);top:calc(${fy * 100}% - 5px);cursor:${DocxEditor.handleCursor(dir)};` +
+        `box-shadow:0 1px 2px rgba(0,0,0,.25);`;
+      h.dataset.dxwImgHandle = dir;
+      overlay.appendChild(h);
+    }
+    if (el.dataset.dxwModel3d) {
+      const move = document.createElement("button");
+      move.type = "button";
+      move.dataset.dxwObjectMove = "1";
+      move.title = "Drag to move 3D object";
+      move.setAttribute("aria-label", "Move 3D object");
+      move.textContent = "Move";
+      move.style.cssText =
+        "position:absolute;left:6px;top:6px;border:1px solid #8ab4f8;border-radius:4px;" +
+        "padding:3px 7px;background:rgba(255,255,255,.94);color:#174ea6;font:600 11px system-ui,sans-serif;" +
+        "pointer-events:auto;cursor:move;box-shadow:0 1px 3px rgba(0,0,0,.2);";
+      overlay.appendChild(move);
+    }
+
+    // Wrap-mode mini toolbar (Word: Inline / Square / Top and bottom).
+    const bar = document.createElement("div");
+    bar.style.cssText =
+      "position:absolute;display:flex;gap:2px;background:#fff;" +
+      "border:1px solid #dadce0;border-radius:5px;box-shadow:0 2px 8px rgba(0,0,0,.18);" +
+      "padding:2px;pointer-events:auto;font:11px system-ui,sans-serif;white-space:nowrap;z-index:2147483647;";
+    const isFloating = isFloatingDrawing(src);
+    const modes: ["inline" | "square" | "topAndBottom" | "none" | "behind", string][] = [
+      ["inline", "Inline"],
+      ["square", "Wrap"],
+      ["topAndBottom", "Top+Bottom"],
+      ["none", "In front"],
+      ["behind", "Behind"],
+    ];
+    for (const [mode, label] of modes) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      const active =
+        (mode === "inline" && !isFloating) ||
+        (isFloating && this.currentWrap(src) === mode);
+      b.setAttribute("aria-pressed", String(active));
+      b.style.cssText =
+        `border:1px solid ${active ? "#8ab4f8" : "transparent"};border-radius:4px;padding:3px 7px;` +
+        `cursor:pointer;color:${active ? "#174ea6" : "#3c4043"};font-weight:${active ? "600" : "400"};` +
+        `background:${active ? "#d2e3fc" : "transparent"};`;
+      b.addEventListener("mousedown", (me) => {
+        me.preventDefault();
+        me.stopPropagation();
+      });
+      b.addEventListener("click", (ce) => {
+        ce.stopPropagation();
+        const command: SelectedObjectCommand = mode === "inline" ? "wrapInline"
+          : mode === "square" ? "wrapSquare"
+            : mode === "topAndBottom" ? "wrapTopAndBottom"
+              : mode === "behind" ? "wrapBehind" : "wrapFront";
+        if (!this.runSelectedObjectCommand(command)) this.deselectImage();
+      });
+      bar.appendChild(b);
+    }
+    const sep = document.createElement("span");
+    sep.style.cssText = "width:1px;background:#dadce0;margin:2px 2px;";
+    bar.appendChild(sep);
+    const extra = (label: string, title: string, fn: () => void) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.title = title;
+      b.style.cssText = "border:none;border-radius:3px;padding:3px 7px;cursor:pointer;color:#3c4043;background:transparent;";
+      b.addEventListener("mousedown", (me) => {
+        me.preventDefault();
+        me.stopPropagation();
+      });
+      b.addEventListener("click", (ce) => {
+        ce.stopPropagation();
+        fn();
+      });
+      bar.appendChild(b);
+    };
+    const context = this.getSelectedObjectContext();
+    if (context?.kind === "image" || context?.kind === "model3d") {
+      extra("Alt", "Alternative text", () => { this.runSelectedObjectCommand("altText"); });
+    }
+    extra("Size", "Exact size (px)", () => { this.runSelectedObjectCommand("size"); });
+    extra("Position", "Exact page position (px)", () => { this.runSelectedObjectCommand("position"); });
+    const drawingBinding = kind === "drawing"
+      ? this.host.getHandle()?.drawings.find((binding) => binding.item.src === src)
+      : undefined;
+    if (kind === "drawing") {
+      const drawingIsLine = isDrawingLine(src);
+      if (context?.kind === "shape" || context?.kind === "line") {
+        extra("Rotate", "Set rotation (degrees)", () => { this.runSelectedObjectCommand("rotate"); });
+      }
+      if (!drawingIsLine) {
+        if (context?.kind === "shape" || context?.kind === "smartArt") {
+          extra(
+            context.kind === "smartArt" ? (context.smartArtNodeSelected ? "Node fill" : "Fill all") : "Fill",
+            context.kind === "smartArt" ? (context.smartArtNodeSelected ? "Selected SmartArt node fill" : "All SmartArt node fills") : "Shape fill color",
+            () => { this.runSelectedObjectCommand("fill"); },
+          );
+        }
+      }
+      if (context?.kind === "line") {
+        extra("Line style", "Line color, weight, and style", () => { this.runSelectedObjectCommand("lineStyle"); });
+      } else if (context?.kind === "shape") {
+        extra("Outline", "Outline color, weight, and style", () => { this.runSelectedObjectCommand("outline"); });
+      }
+      extra("Delete", "Delete shape", () => { this.runSelectedObjectCommand("delete"); });
+    }
+    if (drawingBinding?.item.textboxStory && !isDrawingWordArt(src)) {
+      extra("Edit text", "Edit shape text with the Home font controls", () => { this.runSelectedObjectCommand("editText"); });
+    }
+    if (context?.kind === "smartArt" && this.selectedSmartArtNodeIndex !== null) {
+      extra("Edit text", "Edit selected SmartArt node text", () => { this.runSelectedObjectCommand("editText"); });
+    }
+    if (kind === "drawing" && isDrawingWordArt(src)) {
+      extra("Edit text", "Edit WordArt text", () => this.editDrawingWordArt(src));
+    }
+    if (kind === "image") {
+      extra("Replace", "Replace image\u2026", () => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/png,image/jpeg,image/gif,image/webp";
+        input.addEventListener("change", () => {
+          const f = input.files?.[0];
+          if (!f) return;
+          void f.arrayBuffer().then((buf) => {
+            const bytes = new Uint8Array(buf);
+            const ext = (f.type.split("/")[1] ?? "png").replace("jpeg", "jpg");
+            this.host.history?.checkpoint();
+            const relId = this.host.doc.addImageResource(bytes, ext === "jpg" ? "jpeg" : ext);
+            if (replaceImageBlip(this.host.doc, src, relId)) this.host.rerender();
+          });
+        });
+        input.click();
+        this.deselectImage();
+      });
+    }
+    if (el.dataset.dxwModel3d) {
+      extra("Reset 3D", "Reset 3D rotation", () => { this.runSelectedObjectCommand("reset3d"); });
+    }
+    const surface = el.parentElement!;
+    surface.appendChild(overlay);
+    this.imageOverlay = overlay;
+    // The border, handles and move grip above are direct-manipulation affordances
+    // and always shown; the mini toolbar is chrome a host may want to own itself.
+    if (this.host.suppressObjectToolbar) {
+      this.imageToolbar = null;
+    } else {
+      const zoom = this.host.zoom ?? 1;
+      const surfaceRect = surface.getBoundingClientRect();
+      const objectRect = el.getBoundingClientRect();
+      bar.style.left = `${(objectRect.left - surfaceRect.left) / zoom}px`;
+      bar.style.top = `${(objectRect.top - surfaceRect.top) / zoom - 30}px`;
+      surface.appendChild(bar);
+      const pageWidth = parseFloat(surface.style.width) || surfaceRect.width / zoom;
+      const left = Math.max(0, Math.min(parseFloat(bar.style.left), pageWidth - bar.offsetWidth));
+      bar.style.left = `${left}px`;
+      this.imageToolbar = bar;
+    }
+    this.notifyObjectSelection();
+    this.focusText();
+  }
+
+  private deleteSelectedImage(): void {
+    if (!this.selectedImage) return;
+    const src = this.selectedImage.src;
+    this.host.history?.checkpoint();
+    if (removeDrawingRun(this.host.doc, src)) {
+      this.host.doc.refresh();
+      this.host.rerender(undefined, "global");
+    }
+    this.deselectImage();
+  }
+
+  // ---------- watermarks / WordArt: select + edit ----------
+
+  private selectedWordArt: { el: HTMLElement; src: XmlElement } | null = null;
+  private wordArtOverlay: HTMLDivElement | null = null;
+
+  private deselectWordArt(): void {
+    this.wordArtOverlay?.remove();
+    this.wordArtOverlay = null;
+    this.selectedWordArt = null;
+  }
+
+  /** Re-select the same watermark after a re-render replaced its element. */
+  private reselectWordArt(src: XmlElement): void {
+    const handle = this.host.getHandle();
+    const b = handle?.wordarts.find((w) => w.item.src === src);
+    if (b?.item.src) this.selectWordArt(b.el, b.item.src);
+    else this.deselectWordArt();
+  }
+
+  /**
+   * Mousedown on a checkbox glyph (legacy form field or modern content
+   * control): toggle its checked state instead of dropping a caret. Routed
+   * through history so it undoes like any other edit. Suggesting mode toggles
+   * directly too — a checkbox's checked state is form data, not tracked
+   * prose, and Word does not record it as a w:ins/w:del revision. Returns true
+   * if consumed.
+   */
+  private startCheckboxInteraction(e: MouseEvent, target: HTMLElement): boolean {
+    if (e.button !== 0) return false;
+    const cbNode = target.closest?.("[data-dxw-checkbox]") as HTMLElement | null;
+    if (!cbNode) return false;
+    const handle = this.host.getHandle();
+    const binding = handle?.bindings.find((b) => b.el === cbNode);
+    const src = binding?.item.src;
+    const cbEl = checkboxStateElement(src?.run, src?.t);
+    if (!cbEl) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    this.suppressNextMouseUp = true;
+    this.hideCaret();
+    this.host.history?.checkpoint();
+    toggleCheckbox(this.host.doc, cbEl);
+    this.host.doc.refresh();
+    this.host.rerender();
+    // Keep the editor focused so keyboard shortcuts (undo/redo) still land.
+    this.focusText();
+    return true;
+  }
+
+  /**
+   * Mousedown on a WordArt / text watermark. Front watermarks capture the
+   * click on their ink directly; behind ones sit under the text layer, so
+   * (mirroring behind-image selection) we hit-test by the ink's box only
+   * when the click didn't land on a glyph. Returns true if consumed.
+   */
+  private startWordArtInteraction(e: MouseEvent, target: HTMLElement): boolean {
+    if (this.wordArtOverlay?.contains(target)) return false; // let the toolbar work
+    const handle = this.host.getHandle();
+    if (!handle || handle.wordarts.length === 0) return false;
+    let binding = handle.wordarts.find((b) => b.el === target || b.el.contains(target));
+    if (
+      !binding &&
+      !target.closest("button") &&
+      !this.caretFromPoint(e.clientX, e.clientY)
+    ) {
+      binding = handle.wordarts.find((b) => {
+        const ink = (b.el.querySelector("[data-dxw-wordart-ink]") as HTMLElement | null) ?? b.el;
+        const r = ink.getBoundingClientRect();
+        return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      });
+    }
+    if (!binding || !binding.item.src) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    this.suppressNextMouseUp = true;
+    this.selectWordArt(binding.el, binding.item.src);
+    return true;
+  }
+
+  private selectWordArt(el: HTMLElement, src: XmlElement): void {
+    this.deselectImage();
+    this.deselectWordArt();
+    this.hideCaret();
+    this.selectedWordArt = { el, src };
+
+    const overlay = document.createElement("div");
+    overlay.style.position = "absolute";
+    overlay.style.left = el.style.left;
+    overlay.style.top = el.style.top;
+    overlay.style.width = el.style.width;
+    overlay.style.height = el.style.height;
+    // Match the art's rotation so the chrome hugs the rotated box.
+    overlay.style.transform = el.style.transform;
+    overlay.style.transformOrigin = el.style.transformOrigin || "50% 50%";
+    overlay.style.border = "1.5px dashed #1a73e8";
+    overlay.style.boxSizing = "border-box";
+    overlay.style.pointerEvents = "none";
+    overlay.style.zIndex = "9";
+
+    // Floating toolbar (kept upright: it does NOT inherit the box rotation
+    // because it's a child positioned by its own top/left, and we counter-
+    // rotate it so the buttons read normally).
+    const bar = document.createElement("div");
+    bar.style.cssText =
+      "position:absolute;top:-32px;left:0;display:flex;gap:2px;background:#fff;" +
+      "border:1px solid #dadce0;border-radius:5px;box-shadow:0 2px 8px rgba(0,0,0,.18);" +
+      "padding:2px;pointer-events:auto;font:11px system-ui,sans-serif;white-space:nowrap;";
+    const rot = wordArtRotation(src);
+    if (rot) bar.style.transform = `rotate(${-rot}deg)`;
+    bar.style.transformOrigin = "0 100%";
+
+    const button = (label: string, title: string, fn: () => void): void => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.title = title;
+      b.dataset.dxwWmBtn = title;
+      b.style.cssText =
+        "border:none;border-radius:3px;padding:3px 7px;cursor:pointer;color:#3c4043;background:transparent;";
+      b.addEventListener("mousedown", (me) => {
+        me.preventDefault();
+        me.stopPropagation();
+      });
+      b.addEventListener("click", (ce) => {
+        ce.stopPropagation();
+        fn();
+      });
+      bar.appendChild(b);
+    };
+
+    button("Edit text", "Edit watermark text", () => {
+      const cur = wordArtText(src);
+      void this.askText({
+        title: "Watermark text",
+        value: cur,
+      }).then((next) => {
+        if (next === null || next === cur) return;
+        this.host.history?.checkpoint();
+        if (setWordArtText(this.host.doc, src, next)) {
+          this.host.rerender();
+          this.reselectWordArt(src);
+        }
+      });
+    });
+    const sep1 = document.createElement("span");
+    sep1.style.cssText = "width:1px;background:#dadce0;margin:2px 2px;";
+    bar.appendChild(sep1);
+    button("−", "Less opaque", () => this.bumpWordArtOpacity(src, -0.1));
+    button("+", "More opaque", () => this.bumpWordArtOpacity(src, +0.1));
+    const sep2 = document.createElement("span");
+    sep2.style.cssText = "width:1px;background:#dadce0;margin:2px 2px;";
+    bar.appendChild(sep2);
+    button("Rotate", "Set rotation (degrees)", () => {
+      const cur = wordArtRotation(src);
+      void this.askText({
+        title: "Watermark rotation",
+        label: "Degrees clockwise",
+        value: String(cur),
+        inputType: "number",
+        step: 1,
+      }).then((next) => {
+        if (next === null) return;
+        const degrees = parseFloat(next);
+        if (!Number.isFinite(degrees)) return;
+        this.host.history?.checkpoint();
+        if (setWordArtRotation(this.host.doc, src, degrees)) {
+          this.host.rerender();
+          this.reselectWordArt(src);
+        }
+      });
+    });
+    const sep3 = document.createElement("span");
+    sep3.style.cssText = "width:1px;background:#dadce0;margin:2px 2px;";
+    bar.appendChild(sep3);
+    button("Delete", "Delete watermark", () => {
+      this.host.history?.checkpoint();
+      if (deleteWatermark(this.host.doc, src)) this.host.rerender();
+      this.deselectWordArt();
+    });
+
+    overlay.appendChild(bar);
+    el.parentElement!.appendChild(overlay);
+    this.wordArtOverlay = overlay;
+    this.focusText();
+  }
+
+  private bumpWordArtOpacity(src: XmlElement, delta: number): void {
+    const cur = wordArtOpacity(src);
+    const next = Math.max(0.1, Math.min(1, Math.round((cur + delta) * 10) / 10));
+    if (next === cur) return;
+    this.host.history?.checkpoint();
+    if (setWordArtOpacity(this.host.doc, src, next)) {
+      this.host.rerender();
+      this.reselectWordArt(src);
+    }
+  }
+
+  private deleteSelectedWordArt(): void {
+    if (!this.selectedWordArt) return;
+    const src = this.selectedWordArt.src;
+    this.host.history?.checkpoint();
+    if (deleteWatermark(this.host.doc, src)) this.host.rerender();
+    this.deselectWordArt();
+  }
+
+  private currentWrap(drawingEl: XmlElement): "square" | "topAndBottom" | "none" | "behind" {
+    const anchor = drawingEl.children.find((c) => localName(c.name) === "anchor");
+    if (!anchor) return "none";
+    const isBehind = Object.entries(anchor.attrs).some(([k, v]) => localName(k) === "behindDoc" && v === "1");
+    if (isBehind && anchor.children.some((c) => localName(c.name) === "wrapNone")) return "behind";
+    if (anchor.children.some((c) => localName(c.name) === "wrapTopAndBottom")) return "topAndBottom";
+    if (anchor.children.some((c) => localName(c.name) === "wrapNone")) return "none";
+    return "square";
+  }
+
+  /** Handle mousedown on images / their resize handle. Returns true if consumed. */
+  private startImageInteraction(e: MouseEvent, target: HTMLElement): boolean {
+    const zoom = this.host.zoom ?? 1;
+    const objectMove = target.closest?.("[data-dxw-object-move]") as HTMLElement | null;
+
+    // The capture-phase editor handler sees toolbar clicks before the button's
+    // own mousedown listener. Leave them to the toolbar instead of starting a
+    // text selection that removes the selected object and its controls.
+    if (this.imageToolbar?.contains(target)) {
+      this.suppressNextMouseUp = true;
+      return true;
+    }
+
+    // The live 3D viewport owns drags once selected; its pointer handler
+    // updates the native model orientation instead of moving the picture box.
+    if (target.closest?.("[data-dxw-model3d-viewer]")) return true;
+
+    // Resize handles: corners aspect-locked, edges free-stretch (Word).
+    // The element previews live; the model updates once on release, and the
+    // selection chrome survives the re-render.
+    if (target.dataset.dxwImgHandle && this.selectedImage) {
+      e.preventDefault();
+      e.stopPropagation();
+      const dir = target.dataset.dxwImgHandle;
+      const { el, src } = this.selectedImage;
+      const line = this.selectedImage.kind === "drawing" && isDrawingLine(src);
+      const nearPt = { x: el.getBoundingClientRect().left, y: el.getBoundingClientRect().top };
+      const w0 = parseFloat(el.style.width);
+      const h0 = parseFloat(el.style.height);
+      const left0 = parseFloat(el.style.left) || 0;
+      const top0 = parseFloat(el.style.top) || 0;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let w = w0;
+      let h = h0;
+      const apply = (tgt: HTMLElement) => {
+        tgt.style.width = `${w}px`;
+        tgt.style.height = `${h}px`;
+        // Keep the opposite edge fixed while dragging a west/north handle.
+        tgt.style.left = `${dir.includes("w") ? left0 + (w0 - w) : left0}px`;
+        tgt.style.top = `${dir.includes("n") ? top0 + (h0 - h) : top0}px`;
+      };
+      const onMove = (me: MouseEvent) => {
+        const dx = (me.clientX - startX) / zoom;
+        const dy = (me.clientY - startY) / zoom;
+        w = dir.includes("e") ? w0 + dx : dir.includes("w") ? w0 - dx : w0;
+        h = dir.includes("s") ? h0 + dy : dir.includes("n") ? h0 - dy : h0;
+        if (dir.length === 2) {
+          // Corner: aspect-locked, driven by the dominant cursor axis.
+          const scale = Math.max(0.05, Math.abs(dx) > Math.abs(dy) ? w / w0 : h / h0);
+          w = w0 * scale;
+          h = h0 * scale;
+        }
+        w = Math.max(8, w);
+        h = line ? h0 : Math.max(8, h);
+        apply(el);
+        if (this.imageOverlay) apply(this.imageOverlay);
+      };
+      const onUp = () => {
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+        this.suppressNextMouseUp = true;
+        if (Math.abs(w - w0) > 0.5 || Math.abs(h - h0) > 0.5) {
+          this.host.history?.checkpoint();
+          if (resizeDrawing(this.host.doc, src, w, h)) {
+            const floating = isFloatingDrawing(src);
+            if (floating && (dir.includes("w") || dir.includes("n"))) {
+              // Keep the fixed edge fixed in the document too.
+              adjustFloatingPosition(this.host.doc, src, dir.includes("w") ? w0 - w : 0, dir.includes("n") ? h0 - h : 0);
+            }
+            if (!floating) {
+              this.floatIfClipped(src, src, h, parseFloat(el.style.left) || null);
+            }
+            this.host.rerender();
+            this.reselectImage(src, nearPt);
+            return;
+          }
+        }
+        // No effective change: restore the preview geometry.
+        el.style.width = `${w0}px`;
+        el.style.height = `${h0}px`;
+        el.style.left = `${left0}px`;
+        el.style.top = `${top0}px`;
+        this.reselectImage(src, nearPt);
+      };
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+      return true;
+    }
+
+    // Drag on an equation moves it; a plain click opens the math editor
+    // (handled in onMouseUp).
+    const mathTarget = target.closest?.("[data-dxw-math]") as HTMLElement | null;
+    if (mathTarget) {
+      const handle = this.host.getHandle();
+      const mathBinding = handle?.bindings.find((b) => b.el === mathTarget);
+      const oMathEl = mathBinding?.item.mathSrc;
+      if (oMathEl) {
+        e.preventDefault();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        let moved = false;
+        const onMove = (me: MouseEvent) => {
+          if (!moved && Math.hypot(me.clientX - startX, me.clientY - startY) > 5) moved = true;
+          if (moved) this.showDropIndicator(me.clientX, me.clientY);
+        };
+        const onUp = (me: MouseEvent) => {
+          document.removeEventListener("mousemove", onMove);
+          document.removeEventListener("mouseup", onUp);
+          this.hideDropIndicator();
+          if (!moved) return; // mouseup opens the math editor
+          this.suppressNextMouseUp = true;
+          const dest = this.caretFromPoint(me.clientX, me.clientY) ?? this.nearestCaret(me.clientX, me.clientY);
+          if (!dest) return;
+          this.host.history?.checkpoint();
+          if (moveMath(this.host.doc, oMathEl, dest.t, dest.offset)) this.host.rerender();
+        };
+        document.addEventListener("mousemove", onMove);
+        document.addEventListener("mouseup", onUp);
+        return true;
+      }
+    }
+
+    // Click selects a vector drawing group (icon/logo overlay); drag
+    // re-anchors it to the drop position, same as an inline image.
+    const drawingTarget = objectMove && this.selectedImage?.kind === "drawing"
+      ? this.selectedImage.el
+      : target.closest?.("[data-dxw-drawing]") as HTMLElement | null;
+    const handle = this.host.getHandle();
+    let drawingBinding = drawingTarget
+      ? handle?.drawings.find((b) => b.el === drawingTarget)
+      : undefined;
+    const smartArtNodeTarget = target.closest?.("[data-dxw-smart-art-node]") as HTMLElement | null;
+    const smartArtNodeIndex = smartArtNodeTarget
+      ? Number.parseInt(smartArtNodeTarget.dataset.dxwSmartArtNode ?? "", 10)
+      : null;
+    if (!drawingBinding && !target.closest("button")) {
+      const pointCaret = this.caretFromPoint(e.clientX, e.clientY);
+      if (!pointCaret || !this.inActiveRegion(pointCaret.t)) {
+        drawingBinding = handle?.drawings.find((candidate) => {
+          if (!candidate.item.behind) return false;
+          const rect = candidate.el.getBoundingClientRect();
+          return e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+        });
+      }
+    }
+    if (drawingBinding) {
+      const binding = drawingBinding;
+      if (!binding) return false;
+      // Region gate (mirrors text): a header/footer drawing is only
+      // selectable/draggable while editing that part, and body drawings are
+      // inert while editing a header/footer. Without this a header image could
+      // be grabbed from body mode and dragged — often into oblivion.
+      const textboxStory = binding.item.textboxStory === true;
+      if (!textboxStory && (this.regionOf(binding.item.src) === "hf") !== this.inHeaderFooter) return false;
+      if (textboxStory && this.textboxStory === binding.item.src) return false;
+      e.preventDefault();
+      e.stopPropagation();
+      this.suppressNextMouseUp = true;
+      if (e.detail >= 2) {
+        if (binding.item.smartArtData && smartArtNodeIndex !== null && Number.isFinite(smartArtNodeIndex)) {
+          this.selectImage(binding.el, binding.item.src, undefined, "drawing", smartArtNodeIndex);
+          this.editSmartArtNodeText(binding.item.src, smartArtNodeIndex);
+          return true;
+        }
+        if (textboxStory) {
+          this.enterTextboxStory(binding.item.src, e.clientX, e.clientY);
+          return true;
+        }
+        if (isDrawingWordArt(binding.item.src)) {
+          this.editDrawingWordArt(binding.item.src);
+          return true;
+        }
+      }
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const el = binding.el;
+      const left0 = parseFloat(el.style.left) || 0;
+      const top0 = parseFloat(el.style.top) || 0;
+      const rect0 = binding.el.getBoundingClientRect();
+      let moved = false;
+      let toolbarLeft0 = 0;
+      let toolbarTop0 = 0;
+      const onMove = (me: MouseEvent) => {
+        if (!moved && Math.hypot(me.clientX - startX, me.clientY - startY) > 5) {
+          moved = true;
+          if (binding.item.anchored) {
+            if (this.selectedImage?.src !== binding.item.src) {
+              this.selectImage(el, binding.item.src, undefined, "drawing", Number.isFinite(smartArtNodeIndex) ? smartArtNodeIndex : null);
+            }
+            toolbarLeft0 = parseFloat(this.imageToolbar?.style.left ?? "") || 0;
+            toolbarTop0 = parseFloat(this.imageToolbar?.style.top ?? "") || 0;
+          }
+        }
+        if (!moved) return;
+        if (binding.item.anchored) {
+          const dx = (me.clientX - startX) / zoom;
+          const dy = (me.clientY - startY) / zoom;
+          el.style.left = `${left0 + dx}px`;
+          el.style.top = `${top0 + dy}px`;
+          if (this.imageOverlay) {
+            this.imageOverlay.style.left = `${left0 + dx}px`;
+            this.imageOverlay.style.top = `${top0 + dy}px`;
+          }
+          if (this.imageToolbar) {
+            this.imageToolbar.style.left = `${toolbarLeft0 + dx}px`;
+            this.imageToolbar.style.top = `${toolbarTop0 + dy}px`;
+          }
+        } else {
+          this.showDropIndicator(me.clientX, me.clientY);
+        }
+      };
+      const onUp = (me: MouseEvent) => {
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+        this.hideDropIndicator();
+        this.suppressNextMouseUp = false;
+        if (!moved) {
+          this.selectImage(binding.el, binding.item.src, undefined, "drawing", Number.isFinite(smartArtNodeIndex) ? smartArtNodeIndex : null);
+          return;
+        }
+        if (binding.item.anchored) {
+          this.host.history?.checkpoint();
+          const dxClient = me.clientX - startX;
+          const dyClient = me.clientY - startY;
+          const want = { x: rect0.left + dxClient, y: rect0.top + dyClient };
+          const pageRect = el.closest(".dxw-page")?.getBoundingClientRect();
+          const centerX = want.x + rect0.width / 2;
+          const centerY = want.y + rect0.height / 2;
+          const staysOnPage = !!pageRect &&
+            centerX >= pageRect.left && centerX <= pageRect.right &&
+            centerY >= pageRect.top && centerY <= pageRect.bottom;
+          // The element moved only as a preview. Restore its source position
+          // before applying the pointer delta to the document model.
+          el.style.left = `${left0}px`;
+          el.style.top = `${top0}px`;
+          const changed = staysOnPage
+            ? setFloatingPagePosition(
+                this.host.doc,
+                binding.item.src,
+                left0 + dxClient / zoom,
+                top0 + dyClient / zoom,
+              )
+            : this.moveFloatingDrawing(binding, dxClient, dyClient);
+          if (changed) {
+            this.host.rerender();
+            this.reselectImage(binding.item.src, want);
+          } else {
+            this.reselectImage(binding.item.src, { x: rect0.left, y: rect0.top });
+          }
+          return;
+        }
+        const dwRegion = this.regionOf(binding.item.src);
+        let dest = this.caretFromPoint(me.clientX, me.clientY) ?? this.nearestCaret(me.clientX, me.clientY);
+        if (dest && this.regionOf(dest.t) !== dwRegion) {
+          dest = this.nearestCaret(me.clientX, me.clientY, dwRegion);
+        }
+        if (dest) {
+          this.host.history?.checkpoint();
+          if (moveDrawingTo(this.host.doc, binding.item.src, dest.t)) this.host.rerender();
+        }
+      };
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+      return true;
+    }
+
+    // Click/drag on an image (the img may be nested in a crop viewport).
+    // Behind-text images never receive the click directly — the text layer
+    // paints above them — so when the click isn't on an actual glyph,
+    // hit-test behind images by point (Word keeps them selectable this way).
+    let imageBinding: ImageBinding | undefined;
+    const pointCaret = this.caretFromPoint(e.clientX, e.clientY);
+    if (objectMove && this.selectedImage?.kind === "image") {
+      const selected = this.selectedImage;
+      imageBinding = this.host.getHandle()?.images.find(
+        (binding) => binding.el === selected.el && binding.item.src === selected.src,
+      );
+    } else if (target.tagName === "IMG") {
+      const handle = this.host.getHandle();
+      imageBinding = handle?.images.find((b) => b.el === target || b.el.contains(target));
+    } else if (
+      !target.closest("button") &&
+      !target.dataset.dxwImgHandle &&
+      !this.imageOverlay?.contains(target) &&
+      (!pointCaret || !this.inActiveRegion(pointCaret.t))
+    ) {
+      const handle = this.host.getHandle();
+      imageBinding = handle?.images.find((b) => {
+        if (!b.item.behind) return false;
+        const r = b.el.getBoundingClientRect();
+        return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      });
+    }
+    if (imageBinding) {
+      const binding = imageBinding;
+      if (!binding?.item.src) return false;
+      // Region gate (mirrors text): header/footer images are only
+      // selectable/draggable in hf-edit mode; body images are inert while
+      // editing a header/footer. Blocks the body-mode grab that let a header
+      // image be dragged and lost.
+      if ((this.regionOf(binding.item.src) === "hf") !== this.inHeaderFooter) return false;
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const floating = isFloatingDrawing(binding.item.src!);
+      const moveAsObject = !!objectMove;
+      const el = binding.el;
+      const left0 = parseFloat(el.style.left) || 0;
+      const top0 = parseFloat(el.style.top) || 0;
+      const rect0 = el.getBoundingClientRect();
+      let moved = false;
+      let ghost: HTMLElement | null = null;
+      let toolbarLeft0 = parseFloat(this.imageToolbar?.style.left ?? "") || 0;
+      let toolbarTop0 = parseFloat(this.imageToolbar?.style.top ?? "") || 0;
+      const grabX = e.clientX - el.getBoundingClientRect().left;
+      const grabY = e.clientY - el.getBoundingClientRect().top;
+      const onMove = (me: MouseEvent) => {
+        if (!moved && Math.hypot(me.clientX - startX, me.clientY - startY) > 5) {
+          moved = true;
+          if (!floating && !moveAsObject) {
+            // Inline images re-anchor into text: a translucent ghost travels
+            // with the cursor while the insertion point marks the drop.
+            ghost = el.cloneNode(true) as HTMLElement;
+            ghost.style.position = "fixed";
+            ghost.style.opacity = "0.5";
+            ghost.style.pointerEvents = "none";
+            ghost.style.zIndex = "1000";
+            document.body.appendChild(ghost);
+          } else if (this.selectedImage?.src !== binding.item.src) {
+            // Floating images move live: show the box while dragging.
+            this.selectImage(el, binding.item.src!, binding.item);
+          }
+          if (floating || moveAsObject) {
+            toolbarLeft0 = parseFloat(this.imageToolbar?.style.left ?? "") || 0;
+            toolbarTop0 = parseFloat(this.imageToolbar?.style.top ?? "") || 0;
+          }
+        }
+        if (!moved) return;
+        if (floating || moveAsObject) {
+          // Live move: the element (and its selection chrome) follows.
+          const nl = left0 + (me.clientX - startX) / zoom;
+          const nt = top0 + (me.clientY - startY) / zoom;
+          el.style.left = `${nl}px`;
+          el.style.top = `${nt}px`;
+          if (this.imageOverlay) {
+            this.imageOverlay.style.left = `${nl}px`;
+            this.imageOverlay.style.top = `${nt}px`;
+          }
+          if (this.imageToolbar) {
+            this.imageToolbar.style.left = `${toolbarLeft0 + (me.clientX - startX) / zoom}px`;
+            this.imageToolbar.style.top = `${toolbarTop0 + (me.clientY - startY) / zoom}px`;
+          }
+        } else if (ghost) {
+          ghost.style.left = `${me.clientX - grabX}px`;
+          ghost.style.top = `${me.clientY - grabY}px`;
+          this.showDropIndicator(me.clientX, me.clientY);
+        }
+      };
+      const onUp = (me: MouseEvent) => {
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+        ghost?.remove();
+        this.hideDropIndicator();
+        this.suppressNextMouseUp = true;
+        if (!moved) {
+          this.selectImage(el, binding.item.src!, binding.item);
+          return;
+        }
+        this.host.history?.checkpoint();
+        if (floating) {
+          const src = binding.item.src!;
+          // Desired landing spot in CLIENT space (valid across pages; the
+          // scroll position survives re-renders). Clamp it fully onto the
+          // drop page (nearest page when released in the gap/past an edge):
+          // Word never lets a drag strand an object off the sheet, and the
+          // closed-loop residual correction would otherwise faithfully drag
+          // the image back to the off-page point.
+          let wantClientLeft = rect0.left + (me.clientX - startX);
+          let wantClientTop = rect0.top + (me.clientY - startY);
+          {
+            const cx = wantClientLeft + rect0.width / 2;
+            const cy = wantClientTop + rect0.height / 2;
+            let dropPage = (document.elementFromPoint(cx, cy) as HTMLElement | null)?.closest(".dxw-page") as HTMLElement | null;
+            if (!dropPage) {
+              let bestD = Infinity;
+              for (const p of Array.from(this.host.getHandle()?.root.querySelectorAll<HTMLElement>(".dxw-page") ?? [])) {
+                const pr = p.getBoundingClientRect();
+                const ddx = cx < pr.left ? pr.left - cx : cx > pr.right ? cx - pr.right : 0;
+                const ddy = cy < pr.top ? pr.top - cy : cy > pr.bottom ? cy - pr.bottom : 0;
+                const d = ddx * ddx + ddy * ddy;
+                if (d < bestD) {
+                  bestD = d;
+                  dropPage = p;
+                }
+              }
+            }
+            if (dropPage) {
+              const pr = dropPage.getBoundingClientRect();
+              wantClientLeft = Math.max(pr.left, Math.min(wantClientLeft, pr.right - rect0.width));
+              wantClientTop = Math.max(pr.top, Math.min(wantClientTop, pr.bottom - rect0.height));
+            }
+          }
+          // moveFloatingDrawing reads the element's CURRENT rect - restore the
+          // pre-drag position first so the client delta isn't applied twice.
+          el.style.left = `${left0}px`;
+          el.style.top = `${top0}px`;
+          if (this.moveFloatingDrawing(binding, wantClientLeft - rect0.left, wantClientTop - rect0.top)) {
+            this.host.rerender();
+            // Re-anchoring resolves offsets from the NEW anchor's column
+            // origin (a table cell's text area, not the page margin), which
+            // moveFloatingDrawing cannot know. Measure the landing spot and
+            // correct the residual once - exact for any anchor container,
+            // including a drop on a DIFFERENT page. A header/footer image
+            // paints one instance per page from this src — measure the
+            // instance nearest the drop point, not the first page's copy,
+            // or the "correction" is whole pages long and flings the image
+            // off every sheet.
+            const want = { x: wantClientLeft, y: wantClientTop };
+            const landed = nearestInstance(
+              (this.host.getHandle()?.images ?? []).filter((b) => b.item.src === src),
+              want,
+            );
+            if (landed) {
+              const lr = landed.el.getBoundingClientRect();
+              const errX = (wantClientLeft - lr.left) / zoom;
+              const errY = (wantClientTop - lr.top) / zoom;
+              if (Math.hypot(errX, errY) > 1 && adjustFloatingPosition(this.host.doc, src, errX, errY)) {
+                this.host.rerender();
+              }
+            }
+            this.reselectImage(src, want);
+          } else {
+            // Drop rejected: snap the preview back.
+            el.style.left = `${left0}px`;
+            el.style.top = `${top0}px`;
+            this.reselectImage(src, { x: rect0.left, y: rect0.top });
+          }
+        } else if (moveAsObject) {
+          const src = binding.item.src!;
+          const dx = (me.clientX - startX) / zoom;
+          const dy = (me.clientY - startY) / zoom;
+          const want = { x: rect0.left + me.clientX - startX, y: rect0.top + me.clientY - startY };
+          el.style.left = `${left0}px`;
+          el.style.top = `${top0}px`;
+          setImageWrap(this.host.doc, src, "square", { x: 0, y: 0 });
+          if (setFloatingPagePosition(this.host.doc, src, binding.item.x + dx, binding.item.y + dy)) {
+            this.host.rerender();
+            this.reselectImage(src, want);
+          }
+        } else {
+          // Keep the drop in the image's own region: a body image dropped on
+          // footer text must land at the nearest BODY position, not move into
+          // the footer part (part-scoped r:embed rels dangle there — the
+          // image would silently vanish).
+          const imgRegion = this.regionOf(binding.item.src!);
+          let dest = this.caretFromPoint(me.clientX, me.clientY) ?? this.nearestCaret(me.clientX, me.clientY);
+          if (dest && this.regionOf(dest.t) !== imgRegion) {
+            dest = this.nearestCaret(me.clientX, me.clientY, imgRegion);
+          }
+          if (dest && moveDrawingTo(this.host.doc, binding.item.src!, dest.t)) {
+            const dropX = this.surfaceX(me.clientX, me.clientY);
+            this.floatIfClipped(
+              binding.item.src!,
+              dest.t,
+              binding.item.height,
+              dropX !== null ? dropX - binding.item.width / 2 : null,
+            );
+            this.host.rerender();
+            this.reselectImage(binding.item.src!, { x: me.clientX, y: me.clientY });
+          } else {
+            this.deselectImage();
+          }
+        }
+      };
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+      return true;
+    }
+    return false;
+  }
+
+  private editSmartArtNodeText(src: XmlElement, nodeIndex: number, replacement?: string): void {
+    if (this.smartArtTextEditor) {
+      this.smartArtTextEditor.input.focus();
+      this.smartArtTextEditor.input.select();
+      return;
+    }
+    const binding = this.host.getHandle()?.drawings.find((item) => item.item.src === src);
+    const node = binding?.item.smartArtNodes?.find((item) => item.index === nodeIndex);
+    const surface = binding?.el.parentElement;
+    const original = binding?.item.smartArtData?.items[nodeIndex];
+    if (!binding || !node || !surface || original === undefined) return;
+
+    const zoom = this.host.zoom ?? 1;
+    const surfaceRect = surface.getBoundingClientRect();
+    const drawingRect = binding.el.getBoundingClientRect();
+    const input = document.createElement("input");
+    input.dataset.dxwSmartArtNodeEditor = String(nodeIndex);
+    input.value = replacement ?? original;
+    input.setAttribute("aria-label", `Edit SmartArt node ${nodeIndex + 1}`);
+    input.style.cssText =
+      `position:absolute;left:${(drawingRect.left - surfaceRect.left) / zoom + node.x}px;` +
+      `top:${(drawingRect.top - surfaceRect.top) / zoom + node.y}px;width:${node.width}px;height:${node.height}px;` +
+      "box-sizing:border-box;border:2px solid #1a73e8;border-radius:4px;background:rgba(255,255,255,.96);" +
+      "color:#202124;font:600 14px/1.2 system-ui,sans-serif;text-align:center;padding:4px 8px;" +
+      "z-index:2147483647;outline:none;";
+
+    const near = {
+      x: drawingRect.left + (node.x + node.width / 2) * zoom,
+      y: drawingRect.top + (node.y + node.height / 2) * zoom,
+    };
+    const finish = (commit: boolean, reselect: boolean) => {
+      if (this.smartArtTextEditor?.input !== input) return;
+      this.smartArtTextEditor = null;
+      const next = input.value;
+      input.remove();
+      if (commit && next !== original) {
+        this.host.history?.checkpoint();
+        if (setSmartArtNodeText(this.host.doc, src, nodeIndex, next)) this.host.rerender();
+      }
+      if (reselect) this.reselectImage(src, near, nodeIndex);
+      this.focusText();
+    };
+    this.smartArtTextEditor = { input, finish };
+    input.addEventListener("mousedown", (event) => event.stopPropagation());
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter") {
+        event.preventDefault();
+        finish(true, true);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        finish(false, true);
+      }
+    });
+    input.addEventListener("blur", () => finish(true, true));
+    surface.appendChild(input);
+    input.focus();
+    if (replacement === undefined) input.select();
+    else input.setSelectionRange(input.value.length, input.value.length);
+  }
+
+  private editDrawingWordArt(src: XmlElement): void {
+    if (this.wordArtTextEditor) {
+      this.wordArtTextEditor.input.focus();
+      this.wordArtTextEditor.input.select();
+      return;
+    }
+    const binding = this.host.getHandle()?.drawings.find((item) => item.item.src === src);
+    const art = binding?.el ?? (this.selectedImage?.src === src ? this.selectedImage.el : null);
+    const surface = art?.parentElement;
+    if (!art || !surface) return;
+
+    const original = drawingWordArtText(src);
+    const input = document.createElement("input");
+    input.dataset.dxwWordartEditor = "1";
+    input.value = original;
+    input.setAttribute("aria-label", "Edit WordArt text");
+    input.style.cssText =
+      `position:absolute;left:${art.style.left};top:${art.style.top};width:${art.style.width};height:${art.style.height};` +
+      "box-sizing:border-box;border:2px solid #1a73e8;border-radius:3px;background:rgba(255,255,255,.94);" +
+      "color:#2e74b5;font:700 20px/1.1 system-ui,sans-serif;padding:2px 6px;z-index:2147483647;outline:none;";
+    input.style.transform = art.style.transform;
+    input.style.transformOrigin = art.style.transformOrigin;
+
+    const finish = (commit: boolean, reselect: boolean) => {
+      if (this.wordArtTextEditor?.input !== input) return;
+      this.wordArtTextEditor = null;
+      const next = input.value;
+      input.remove();
+      if (commit && next !== original) {
+        this.host.history?.checkpoint();
+        if (setDrawingWordArtText(this.host.doc, src, next)) this.host.rerender();
+      }
+      if (reselect) this.reselectImage(src);
+      this.focusText();
+    };
+    this.wordArtTextEditor = { input, finish };
+    input.addEventListener("mousedown", (event) => event.stopPropagation());
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter") {
+        event.preventDefault();
+        finish(true, true);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        finish(false, true);
+      }
+    });
+    input.addEventListener("blur", () => finish(true, true));
+    surface.appendChild(input);
+    input.focus();
+    input.select();
+  }
+
+  // ---------- caret placement ----------
+
+  private onMouseUp = (e: MouseEvent): void => {
+    if (this.suppressNextMouseUp) {
+      this.suppressNextMouseUp = false;
+      this.pendingClickTypeCheckpoint = false;
+      this.clickTypeCheckpointUntil = 0;
+      return;
+    }
+    this.pendingClickTypeCheckpoint = false;
+    this.clickTypeCheckpointUntil = 0;
+    if (this.dragSelecting) {
+      // Finalize a drag-selection: keep it, don't collapse to a caret.
+      this.dragSelecting = false;
+      this.notifySelection();
+      this.focusText();
+      return;
+    }
+    // A mouseup inside the selection chrome (wrap bar, resize handles) must
+    // not deselect: removing the bar between mousedown and mouseup detaches
+    // the button and the browser never composes its click (the second wrap
+    // change in a row silently did nothing).
+    if (this.imageOverlay?.contains(e.target as Node) || this.imageToolbar?.contains(e.target as Node)) return;
+    if (this.wordArtOverlay?.contains(e.target as Node)) return;
+    if (this.wordArtTextEditor?.input.contains(e.target as Node)) return;
+    if (this.smartArtTextEditor?.input.contains(e.target as Node)) return;
+    if (this.selectedInkGroup?.overlay.contains(e.target as Node)) return;
+    if ((e.target as HTMLElement | null)?.closest?.("[data-dxw-model3d-viewer]")) return;
+    this.deselectInkGroup();
+    this.deselectImage();
+    this.deselectWordArt();
+    // A click on an equation opens the inline math editor (Word: math zone).
+    const mathEl = (e.target as HTMLElement | null)?.closest?.("[data-dxw-math]") as HTMLElement | null;
+    if (mathEl) {
+      const binding = this.host.getHandle()?.bindings.find((b) => b.el === mathEl);
+      if (binding?.item.mathSrc) {
+        this.openMathEditor(binding.item.mathSrc, e.clientX, e.clientY);
+        return;
+      }
+    }
+    // Word UX: double-click a footnote/endnote reference mark to jump to its
+    // note at the page bottom (the mark is synthetic; renderText tags it).
+    if (e.detail >= 2) {
+      const refEl = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest(
+        "[data-note-ref]",
+      ) as HTMLElement | null;
+      const noteId = refEl?.dataset.noteRef ? parseInt(refEl.dataset.noteRef, 10) : NaN;
+      if (Number.isFinite(noteId) && this.jumpToFootnote(noteId)) return;
+    }
+    const onGlyph = this.caretFromPoint(e.clientX, e.clientY);
+    let caret = onGlyph ?? this.nearestCaret(e.clientX, e.clientY);
+    if (!onGlyph && !this.inHeaderFooter && e.detail === 1 && !e.shiftKey) {
+      caret = this.extendCaretAfterPageTable(e.clientX, e.clientY) ?? caret;
+    }
+    let region = caret ? this.regionOf(caret.t) : "body";
+    const storyObject = (e.target as HTMLElement | null)?.closest?.(
+      "[data-dxw-textbox-story-object]",
+    ) as HTMLElement | null;
+    const storyObjectSource = storyObject
+      ? this.host.getHandle()?.drawings.find((binding) => binding.el === storyObject)?.item.src
+      : undefined;
+    let inTextboxStory =
+      (!!onGlyph && this.belongsToTextboxStory(onGlyph.t)) ||
+      (!!this.textboxStory && storyObjectSource === this.textboxStory);
+    if (this.textboxStory) {
+      if (inTextboxStory) {
+        // Story text has its own editing scope even when its OOXML owner is a
+        // header part; it never turns on ordinary header/footer chrome.
+        region = "body";
+      } else {
+        this.textboxStory = null;
+        this.textboxStoryPage = null;
+        caret = onGlyph && this.regionOf(onGlyph.t) === "body"
+          ? onGlyph
+          : this.nearestCaret(e.clientX, e.clientY, "body");
+        region = "body";
+        inTextboxStory = false;
+      }
+    }
+    // Word UX: a double-click in the top/bottom margin band is header/footer
+    // intent even when the nearest text is body text (or there is none at
+    // all - e.g. pleading paper, whose header is one VML sidebar and no
+    // typed text). Give the part an editable caret target if it lacks one.
+    if (!this.inHeaderFooter && !inTextboxStory && !onGlyph && e.detail >= 2) {
+      const bandPage = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest(
+        ".dxw-page",
+      ) as HTMLElement | null;
+      const band = bandPage ? this.hfBandAt(bandPage, e.clientY) : null;
+      if (band) {
+        const hfCaret = this.hfCaretForBand(bandPage!, band);
+        if (hfCaret) {
+          caret = hfCaret;
+          region = "hf";
+        }
+      }
+    }
+    if (region === "hf") {
+      const pageEl = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest(
+        ".dxw-page",
+      ) as HTMLElement | null;
+      if (pageEl?.dataset.page) this.hfPage = pageEl.dataset.page;
+    }
+
+    if (region === "hf" && !this.inHeaderFooter) {
+      // Word UX: double-click enters header/footer editing.
+      if (e.detail >= 2 && caret) {
+        this.textboxStory = null;
+        this.textboxStoryPage = null;
+        this.inHeaderFooter = true;
+        this.applyHfChrome();
+        this.clearSelection();
+        this.caret = caret;
+        this.positionCaret();
+        this.focusText();
+        return;
+      }
+      // A single click squarely ON header/footer text is gated (Word: the
+      // header is inert until you double-click). Only a click in WHITESPACE
+      // whose nearest text happens to be an hf span (page edges) retries the
+      // nearest body text.
+      if (onGlyph) {
+        this.hideCaret();
+        return;
+      }
+      const bodyCaret = this.nearestCaret(e.clientX, e.clientY, "body");
+      if (bodyCaret) {
+        caret = bodyCaret;
+        region = "body";
+      } else {
+        this.hideCaret();
+        return;
+      }
+    }
+    if (region === "body" && this.inHeaderFooter) {
+      // Word UX: the dimmed body is inert; double-click returns to body
+      // editing (single clicks stay in the header/footer).
+      if (e.detail < 2 || !caret) return;
+      this.inHeaderFooter = false;
+      this.hfPage = null;
+      this.applyHfChrome();
+      this.clearSelection();
+      this.caret = caret;
+      this.positionCaret();
+      this.focusText();
+      return;
+    } else if (region === "body") {
+      this.inHeaderFooter = false;
+      this.hfPage = null;
+    }
+
+    if (caret && region === "body" && !onGlyph && e.detail === 1 && !e.shiftKey) {
+      const columnCaret = this.extendCaretIntoLaterColumn(caret, e.clientX, e.clientY);
+      caret = columnCaret
+        ? this.extendCaretIntoBodyWhitespace(columnCaret, e.clientX, e.clientY, false) ?? columnCaret
+        : this.extendCaretBelowFloatingTable(caret, e.clientX, e.clientY) ??
+          this.extendCaretIntoBodyWhitespace(caret, e.clientX, e.clientY) ??
+          caret;
+    }
+
+    if (caret && e.shiftKey) {
+      const anchor = this.anchorPoint();
+      if (anchor) {
+        this.setSelectionOrCaret(anchor, { t: caret.t, offset: caret.offset });
+        return;
+      }
+    }
+    if (caret && e.detail >= 3) {
+      this.selectParagraphAt(caret);
+      this.focusText();
+      return;
+    }
+    if (caret && e.detail >= 2) {
+      this.clearSelection();
+      this.selectWordAt(caret);
+      this.focusText();
+      return;
+    }
+    // A plain click collapses any owned selection and places the caret.
+    if (this.selection) this.clearSelection();
+    this.dismissSuggestionPopover();
+    if (caret) {
+      this.caret = caret;
+      this.positionCaret();
+      this.focusText();
+      // A click on a tracked change offers accept/reject (view-only or while
+      // suggesting). Placing the caret still works so the text stays editable.
+      const ref = revisionForText(this.host.doc, caret.t);
+      if (ref) this.showSuggestionPopover(ref, e.clientX, e.clientY);
+    } else {
+      this.hideCaret();
+    }
+    // Caret moves change toolbar state (current paragraph style etc.).
+    this.notifySelection();
+  };
+
+  /** Accept/reject popover for a clicked suggestion. Styled to match the
+   * editor chrome (DocxToolbar): white surface, 8px radius, soft shadow, a
+   * revision-ink kind chip, and a primary/secondary pill button pair. */
+  private showSuggestionPopover(ref: RevisionRef, clientX: number, clientY: number): void {
+    this.dismissSuggestionPopover();
+    const isIns = ref.kind === "insertion" || ref.kind === "markInsertion";
+    const ink = isIns ? "#C00000" : "#B0261C"; // matches the markup renderer's revision colors
+    // Author + date come off the revision element (w:author / w:date). Word
+    // stamps these on every w:ins/w:del; show them so a reviewer sees WHO
+    // suggested the change and WHEN, like Google Docs' suggestion card.
+    const attrEndingWith = (suffix: string): string | undefined => {
+      const key = Object.keys(ref.el.attrs).find((k) => k.toLowerCase().endsWith(suffix));
+      return key ? ref.el.attrs[key] : undefined;
+    };
+    const author = ref.author || attrEndingWith("author") || "Unknown";
+    const rawDate = attrEndingWith("date");
+    const when = rawDate ? new Date(rawDate) : null;
+    const dateText = when && !isNaN(when.getTime()) ? when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+    const initials = author
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((p) => p[0])
+      .slice(0, 2)
+      .join("")
+      .toUpperCase() || "?";
+
+    const box = document.createElement("div");
+    box.dataset.dxwSuggestPopover = "1";
+    box.style.cssText =
+      "position:fixed;z-index:1000;display:flex;flex-direction:column;gap:8px;background:#fff;" +
+      "border:1px solid #dadce0;border-radius:10px;box-shadow:0 4px 20px rgba(0,0,0,.18);" +
+      "padding:10px 12px;font:12.5px system-ui,sans-serif;color:#3c4043;min-width:210px;max-width:280px;";
+    box.style.left = `${Math.max(8, Math.min(clientX - 60, window.innerWidth - 292))}px`;
+    box.style.top = `${clientY + 16}px`;
+
+    // Header: avatar + author + kind/date.
+    const head = document.createElement("div");
+    head.style.cssText = "display:flex;align-items:center;gap:8px;";
+    const avatar = document.createElement("span");
+    avatar.style.cssText =
+      `width:26px;height:26px;border-radius:50%;flex-shrink:0;background:${ink};color:#fff;` +
+      `display:flex;align-items:center;justify-content:center;font:600 10.5px system-ui,sans-serif;`;
+    avatar.textContent = initials;
+    const who = document.createElement("div");
+    who.style.cssText = "min-width:0;line-height:1.25;";
+    const nameEl = document.createElement("div");
+    nameEl.style.cssText = "font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    nameEl.textContent = author;
+    const sub = document.createElement("div");
+    sub.style.cssText = `font-size:11px;color:${ink};`;
+    sub.textContent = (isIns ? "Suggested insertion" : "Suggested deletion") + (dateText ? ` · ${dateText}` : "");
+    who.append(nameEl, sub);
+    head.append(avatar, who);
+    box.appendChild(head);
+
+    const btnRow = document.createElement("div");
+    btnRow.style.cssText = "display:flex;gap:8px;justify-content:flex-end;";
+    box.appendChild(btnRow);
+
+    const mkBtn = (text: string, title: string, primary: boolean, fn: () => void): void => {
+      const b = document.createElement("button");
+      b.textContent = text;
+      b.title = title;
+      const base = primary
+        ? "border:1px solid #1a73e8;background:#1a73e8;color:#fff;"
+        : "border:1px solid #dadce0;background:#fff;color:#3c4043;";
+      b.style.cssText =
+        base + "border-radius:14px;padding:4px 14px;cursor:pointer;font:600 12px system-ui,sans-serif;";
+      b.addEventListener("mouseenter", () => {
+        b.style.background = primary ? "#1765cc" : "#f1f3f4";
+      });
+      b.addEventListener("mouseleave", () => {
+        b.style.background = primary ? "#1a73e8" : "#fff";
+      });
+      b.addEventListener("mousedown", (me) => {
+        me.preventDefault();
+        me.stopPropagation();
+      });
+      b.addEventListener("click", (ce) => {
+        ce.stopPropagation();
+        fn();
+      });
+      btnRow.appendChild(b);
+    };
+    mkBtn("✓ Accept", "Accept this suggestion", true, () => this.acceptRevisionRef(ref));
+    mkBtn("✗ Reject", "Reject this suggestion", false, () => this.rejectRevisionRef(ref));
+    document.body.appendChild(box);
+    this.suggestionPopover = box;
+  }
+
+  private dismissSuggestionPopover(): void {
+    this.suggestionPopover?.remove();
+    this.suggestionPopover = null;
+  }
+
+  /** True when the element belongs to the region currently being edited. */
+  private inActiveRegion(t: XmlElement): boolean {
+    const owner = (this.host.getHandle()?.bindingsByText.get(t) ?? [])
+      .find((binding) => binding.item.textboxStory)?.item.textboxStory;
+    if (owner) return this.textboxStory === owner;
+    if (this.textboxStory) return false;
+    return (this.regionOf(t) === "hf") === this.inHeaderFooter;
+  }
+
+  /** Which part tree the element lives in: document body or header/footer. */
+  private mathEditorEl: HTMLDivElement | null = null;
+
+  /**
+   * Inline equation editor. One consistent popover for every equation: it
+   * shows the equation's linear form. Equations that round-trip losslessly
+   * through that form are editable (linear text in, OMML back out); equations
+   * whose structure the linear form can't represent (matrices, n-ary/limit
+   * over-under groups, accents, equation arrays) open read-only so a stray
+   * edit can never silently rewrite their OMML.
+   */
+  private openMathEditor(oMathEl: XmlElement, clientX: number, clientY: number): void {
+    this.closeMathEditor();
+    this.hideCaret();
+    const original = mathLinearOf(this.host.doc, oMathEl);
+    const editable = isLinearSafe(oMathEl);
+    const box = document.createElement("div");
+    box.style.cssText =
+      "position:fixed;z-index:1000;background:#fff;border:1px solid #dadce0;border-radius:8px;" +
+      "box-shadow:0 4px 16px rgba(0,0,0,.18);padding:8px;display:flex;flex-direction:column;gap:6px;" +
+      "font:13px system-ui,sans-serif;";
+    box.style.left = `${Math.max(8, clientX - 140)}px`;
+    box.style.top = `${clientY + 14}px`;
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:6px;align-items:center;";
+    const input = document.createElement("input");
+    input.value = original;
+    input.title = "Linear math: x^2, x_i, {a+b}/{2}, √{x}, √[n]{x}";
+    input.style.cssText =
+      "width:260px;border:1px solid #dadce0;border-radius:6px;padding:5px 8px;outline:none;" +
+      "font:14px 'Cambria Math','STIX Two Math',serif;transition:border-color .12s,background .12s;";
+    const caption = document.createElement("div");
+    caption.style.cssText = "font:11px system-ui,sans-serif;color:#5f6368;max-width:300px;";
+    row.appendChild(input);
+    box.appendChild(row);
+    box.appendChild(caption);
+    document.body.appendChild(box);
+    this.mathEditorEl = box;
+
+    if (!editable) {
+      // Read-only: the structure can't be represented as linear text, so we
+      // never let it be rewritten. Show the approximation for reference only.
+      input.readOnly = true;
+      input.style.background = "#f1f3f4";
+      input.style.color = "#5f6368";
+      caption.textContent = "Structured equation — text editing is disabled to protect its formatting.";
+      setTimeout(() => input.select(), 0);
+      input.addEventListener("keydown", (ke) => {
+        ke.stopPropagation();
+        if (ke.key === "Escape" || ke.key === "Enter") {
+          this.closeMathEditor();
+          this.focusText();
+        }
+      });
+    } else {
+      caption.textContent = "Linear math: x^2, x_i, {a+b}/{2}, √{x}, √[n]{x}. Enter to apply.";
+      const apply = document.createElement("button");
+      apply.textContent = "Apply";
+      apply.style.cssText =
+        "border:1px solid #dadce0;border-radius:14px;padding:3px 12px;cursor:pointer;background:#1a73e8;color:#fff;";
+      row.appendChild(apply);
+      const reject = () => {
+        input.style.borderColor = "#d93025";
+        input.style.background = "#fce8e6";
+        caption.textContent = "That can't be turned into an equation — check the brackets and try again.";
+        setTimeout(() => {
+          input.style.borderColor = "#dadce0";
+          input.style.background = "#fff";
+        }, 900);
+      };
+      const commitMath = () => {
+        const val = input.value.trim();
+        // Unchanged text: never rewrite (an accidental Apply must be a no-op).
+        if (val === original.trim()) {
+          this.closeMathEditor();
+          this.focusText();
+          return;
+        }
+        // The text must be a representable equation before we touch the OMML.
+        const parsed = parseMathLinear(val);
+        if (parsed.length === 0 || !linearizeMath(parsed).trim()) {
+          reject();
+          return;
+        }
+        this.host.history?.checkpoint();
+        if (setMathLinear(this.host.doc, oMathEl, val)) this.host.rerender();
+        this.closeMathEditor();
+        // Return keyboard focus to the document so undo works immediately.
+        this.focusText();
+      };
+      input.addEventListener("keydown", (ke) => {
+        ke.stopPropagation();
+        if (ke.key === "Enter") commitMath();
+        if (ke.key === "Escape") {
+          this.closeMathEditor();
+          this.focusText();
+        }
+      });
+      apply.addEventListener("click", commitMath);
+      setTimeout(() => input.focus(), 0);
+    }
+
+    const close = (me: MouseEvent) => {
+      if (!box.contains(me.target as Node)) {
+        this.closeMathEditor();
+        document.removeEventListener("mousedown", close);
+      }
+    };
+    setTimeout(() => document.addEventListener("mousedown", close), 0);
+  }
+
+  private closeMathEditor(): void {
+    this.mathEditorEl?.remove();
+    this.mathEditorEl = null;
+  }
+
+  /** Header/footer margin band under a client-space y, if any. */
+  private hfBandAt(pageEl: HTMLElement, clientY: number): "header" | "footer" | null {
+    const rect = pageEl.getBoundingClientRect();
+    const zoom = this.host.zoom ?? 1;
+    const y = (clientY - rect.top) / zoom;
+    const bodyTop = parseFloat(pageEl.dataset.bodyTop ?? "0");
+    const bodyBottom = parseFloat(pageEl.dataset.bodyBottom ?? "1e9");
+    if (y < bodyTop) return "header";
+    if (y > bodyBottom) return "footer";
+    return null;
+  }
+
+  /** Root element kind of a node: header, footer, or body document. */
+  private hfRootOf(t: XmlElement): { root: XmlElement; kind: "hdr" | "ftr" } | null {
+    let cur: XmlElement | undefined = t;
+    let root: XmlElement | undefined;
+    while (cur) {
+      root = cur;
+      cur = this.host.doc.findParentOf(cur);
+    }
+    const ln = root ? localName(root.name) : "";
+    return root && (ln === "hdr" || ln === "ftr") ? { root, kind: ln as "hdr" | "ftr" } : null;
+  }
+
+  /**
+   * A caret target inside the header/footer rendered in the given band of a
+   * page. When the part has no directly typed text (pleading paper: all its
+   * text sits inside an anchored VML textbox), an empty run is added to its
+   * last paragraph so a real header can be typed alongside the shapes.
+   */
+  private hfCaretForBand(pageEl: HTMLElement, band: "header" | "footer"): Caret | null {
+    const handle = this.host.getHandle();
+    if (!handle) return null;
+    const wantKind = band === "header" ? "hdr" : "ftr";
+    let part: XmlElement | null = null;
+    for (const b of handle.bindings) {
+      if (!b.item.src?.t) continue;
+      if (b.el.closest(".dxw-page") !== pageEl) continue;
+      const hf = this.hfRootOf(b.item.src.t as XmlElement);
+      if (hf?.kind === wantKind) {
+        part = hf.root;
+        break;
+      }
+    }
+    if (!part) {
+      // No header/footer exists yet - create one like Word does on first
+      // entry into the band.
+      part = this.host.doc.ensureHfPart(band);
+      this.host.rerender();
+    }
+    const paras = part.children.filter((c) => localName(c.name) === "p");
+    const last = paras[paras.length - 1];
+    if (!last) return null;
+    // A w:t directly under one of the paragraph's own runs (never inside an
+    // anchored shape's textbox).
+    const caretAt = (tEl: XmlElement, offset: number): Caret | null => {
+      const b = this.host.getHandle()?.bindings.find((bd) => bd.item.src?.t === tEl);
+      return b?.item.src ? { t: tEl, run: b.item.src.run, offset } : null;
+    };
+    for (const r of last.children) {
+      if (localName(r.name) !== "r") continue;
+      for (const c of r.children) {
+        if (localName(c.name) === "t") return caretAt(c, c.text.length);
+      }
+    }
+    const w = last.name.includes(":") ? last.name.slice(0, last.name.indexOf(":") + 1) : "";
+    const t: XmlElement = { name: `${w}t`, attrs: { "xml:space": "preserve" }, children: [], text: "" };
+    last.children.push({ name: `${w}r`, attrs: {}, children: [t], text: "" });
+    this.host.doc.refresh();
+    this.host.rerender();
+    return caretAt(t, 0);
+  }
+
+  private regionOf(t: XmlElement): "body" | "hf" {
+    if (this.regionModelVersion !== this.host.doc.modelVersion) {
+      this.headerFooterElements = new WeakSet<XmlElement>();
+      const visit = (element: XmlElement): void => {
+        this.headerFooterElements.add(element);
+        for (const child of element.children) visit(child);
+      };
+      for (const root of this.host.doc.revisionRoots()) {
+        const name = localName(root.name);
+        if (name === "hdr" || name === "ftr") visit(root);
+      }
+      this.regionModelVersion = this.host.doc.modelVersion;
+    }
+    return this.headerFooterElements.has(t) ? "hf" : "body";
+  }
+
+  /**
+   * Snap to the closest character boundary on the clicked line — makes
+   * clicks in whitespace, margins, and past line ends behave predictably.
+   */
+  private nearestCaret(x: number, y: number, regionFilter?: "body" | "hf"): Caret | null {
+    const handle = this.host.getHandle();
+    if (!handle) return null;
+    // Resolve the page under (or nearest to) the pointer once, then compare
+    // in surface coordinates from item geometry — calling
+    // getBoundingClientRect per binding is far too slow for drag handlers
+    // on large documents.
+    let pageEl = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest(".dxw-page") as HTMLElement | null;
+    if (!pageEl) {
+      let bestD = Infinity;
+      for (const p of Array.from(handle.root.querySelectorAll<HTMLElement>(".dxw-page"))) {
+        const r = p.getBoundingClientRect();
+        const dx = x < r.left ? r.left - x : x > r.right ? x - r.right : 0;
+        const dy = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+        const d = dx * dx + dy * dy;
+        if (d < bestD) {
+          bestD = d;
+          pageEl = p;
+        }
+      }
+    }
+    const surface = pageEl?.firstElementChild as HTMLElement | null;
+    if (!surface) return null;
+    const srect = surface.getBoundingClientRect();
+    const zoom = this.host.zoom ?? 1;
+    const lx = (x - srect.left) / zoom;
+    const ly = (y - srect.top) / zoom;
+
+    const tableBoundsByText = new Map<XmlElement, { left: number; right: number; top: number; bottom: number }>();
+    for (const grip of handle.grips) {
+      if (grip.item.axis !== "move" || grip.el.parentElement !== surface) continue;
+      const bounds = {
+        left: grip.item.x,
+        right: grip.item.x2 ?? grip.item.x,
+        top: grip.item.y1,
+        bottom: grip.item.y2,
+      };
+      const visit = (node: XmlElement) => {
+        if (localName(node.name) === "t" || localName(node.name) === "delText") {
+          tableBoundsByText.set(node, bounds);
+        }
+        for (const child of node.children) visit(child);
+      };
+      visit(grip.item.tbl);
+    }
+
+    let best: { binding: TextBinding; after: boolean } | null = null;
+    let bestDist = Infinity;
+    const regionOk = (b: TextBinding): boolean =>
+      this.inActiveRegion(b.item.src!.t as XmlElement) &&
+      (!regionFilter || this.regionOf(b.item.src!.t as XmlElement) === regionFilter);
+    const positionOk = (b: TextBinding): boolean => {
+      const bounds = tableBoundsByText.get(b.item.src!.t as XmlElement);
+      return !bounds ||
+        (lx >= bounds.left - 1 && lx <= bounds.right + 1 && ly >= bounds.top - 1 && ly <= bounds.bottom + 1);
+    };
+    for (const b of handle.bindings) {
+      if (!b.item.src?.t) continue;
+      if (b.el.parentElement !== surface) continue;
+      if (!regionOk(b)) continue;
+      if (!positionOk(b)) continue;
+      if (ly < b.item.lineTop - 2 || ly > b.item.lineTop + b.item.lineHeight + 2) continue;
+      const x0 = b.item.x;
+      const x1 = b.item.x + b.item.width;
+      const dx = lx < x0 ? x0 - lx : lx > x1 ? lx - x1 : 0;
+      if (dx < bestDist) {
+        bestDist = dx;
+        best = { binding: b, after: lx > x1 };
+      }
+    }
+    if (!best) {
+      // Nothing on the click's line (e.g. an empty table cell taller than one
+      // text line, or blank space between lines): choose the nearest line
+      // vertically, then use horizontal distance to break ties. Table-cell
+      // bindings participate only while the pointer is inside that table.
+      let bestDy = Infinity;
+      let bestDx = Infinity;
+      let bestAfter = false;
+      for (const b of handle.bindings) {
+        if (!b.item.src?.t) continue;
+        if (b.el.parentElement !== surface) continue;
+        if (!regionOk(b)) continue;
+        if (!positionOk(b)) continue;
+        const top = b.item.lineTop;
+        const bottom = top + b.item.lineHeight;
+        const dy = ly < top ? top - ly : ly > bottom ? ly - bottom : 0;
+        const x0 = b.item.x;
+        const x1 = b.item.x + b.item.width;
+        const dx = lx < x0 ? x0 - lx : lx > x1 ? lx - x1 : 0;
+        if (dy < bestDy - 0.01 || (Math.abs(dy - bestDy) <= 0.01 && dx < bestDx)) {
+          bestDy = dy;
+          bestDx = dx;
+          best = { binding: b, after: lx > (x0 + x1) / 2 };
+          bestAfter = lx > x1;
+        }
+      }
+      if (best) best.after = bestAfter;
+    }
+    if (!best) return null;
+    const src = best.binding.item.src!;
+    const item = best.binding.item;
+    // `best.after` is a VISUAL side (the click landed past the span's right
+    // edge). In an RTL run the visual right edge is the LOGICAL START and the
+    // left edge the logical end, so invert the side→offset mapping the LTR
+    // path assumes — otherwise a right-margin click on an RTL line snaps to the
+    // wrong end of the word.
+    const logicalAfter = item.rtl ? !best.after : best.after;
+    return {
+      t: src.t as XmlElement,
+      run: src.run,
+      offset: src.offset + (logicalAfter ? item.text.length : 0),
+      // Landing after a span's last char keeps the caret on this line even when
+      // the next span starts the line below.
+      bias: logicalAfter && item.text.length > 0 ? "end" : undefined,
+    };
+  }
+
+  private columnAtPoint(
+    page: HTMLElement,
+    x: number,
+    y: number,
+  ): { index: number; left: number; right: number } | null {
+    const bands = JSON.parse(page.dataset.columnBands ?? "[]") as Array<{
+      top: number;
+      colXs: number[];
+      colWidths: number[];
+    }>;
+    let band = bands[0];
+    for (const candidate of bands) {
+      if (candidate.top <= y + 0.01) band = candidate;
+      else break;
+    }
+    if (!band || band.colXs.length < 2) return null;
+    let best = 0;
+    let bestDistance = Infinity;
+    for (let i = 0; i < band.colXs.length; i++) {
+      const left = band.colXs[i];
+      const right = left + band.colWidths[i];
+      const distance = x < left ? left - x : x > right ? x - right : 0;
+      if (distance < bestDistance) {
+        best = i;
+        bestDistance = distance;
+      }
+    }
+    return {
+      index: best,
+      left: band.colXs[best],
+      right: band.colXs[best] + band.colWidths[best],
+    };
+  }
+
+  /** Word columns are one text flow. Clicking an empty later column inserts
+   * the column break that Word otherwise exposes through Layout > Breaks, then
+   * keeps click-and-type's vertical placement inside that column. */
+  private extendCaretIntoLaterColumn(caret: Caret, x: number, y: number): Caret | null {
+    const handle = this.host.getHandle();
+    const page = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest(".dxw-page") as HTMLElement | null;
+    const surface = page?.firstElementChild as HTMLElement | null;
+    if (!handle || !page || !surface) return null;
+    const rect = surface.getBoundingClientRect();
+    const zoom = this.host.zoom ?? 1;
+    const lx = (x - rect.left) / zoom;
+    const ly = (y - rect.top) / zoom;
+    const targetColumn = this.columnAtPoint(page, lx, ly);
+    if (!targetColumn) return null;
+
+    const binding = handle.bindings
+      .filter((candidate) =>
+        candidate.el.parentElement === surface &&
+        candidate.item.src?.t === caret.t &&
+        caret.offset >= candidate.item.src.offset &&
+        caret.offset <= candidate.item.src.offset + candidate.item.text.length,
+      )
+      .sort((a, b) => Math.abs(a.item.lineTop - ly) - Math.abs(b.item.lineTop - ly))[0];
+    if (!binding) return null;
+    const sourceColumn = this.columnAtPoint(
+      page,
+      binding.item.x + Math.max(1, binding.item.width) / 2,
+      binding.item.lineTop,
+    );
+    if (!sourceColumn || targetColumn.index <= sourceColumn.index) return null;
+
+    const rEl = this.host.doc.findParentOf(caret.t);
+    const pEl = rEl && this.host.doc.findParentOf(rEl);
+    if (!rEl || !pEl || localName(rEl.name) !== "r" || localName(pEl.name) !== "p") return null;
+    const prefix = rEl.name.includes(":") ? rEl.name.slice(0, rEl.name.indexOf(":") + 1) : "";
+    const rPr = rEl.children.find((child) => localName(child.name) === "rPr");
+    const breakRuns: XmlElement[] = [];
+    for (let i = sourceColumn.index; i < targetColumn.index; i++) {
+      breakRuns.push({
+        name: `${prefix}r`,
+        attrs: {},
+        children: [
+          ...(rPr ? [cloneXml(rPr)] : []),
+          { name: `${prefix}br`, attrs: { [`${prefix}type`]: "column" }, children: [], text: "" },
+        ],
+        text: "",
+      });
+    }
+    const runIndex = pEl.children.indexOf(rEl);
+    const oldText = caret.t.text;
+    let targetText = caret.t;
+    this.host.history?.checkpoint();
+    if (caret.offset <= 0) {
+      pEl.children.splice(runIndex, 0, ...breakRuns);
+    } else {
+      const tailText: XmlElement = {
+        name: caret.t.name,
+        attrs: { ...caret.t.attrs, "xml:space": "preserve" },
+        children: [],
+        text: oldText.slice(caret.offset),
+      };
+      const tailRun: XmlElement = {
+        name: rEl.name,
+        attrs: {},
+        children: [...(rPr ? [cloneXml(rPr)] : []), tailText],
+        text: "",
+      };
+      caret.t.text = oldText.slice(0, caret.offset);
+      pEl.children.splice(runIndex + 1, 0, ...breakRuns, tailRun);
+      targetText = tailText;
+    }
+
+    this.caret = { t: targetText, run: caret.run, offset: 0 };
+    this.pendingClickTypeCheckpoint = true;
+    this.commit(false, "global");
+    return this.nearestCaret(x, y, "body") ?? this.caret;
+  }
+
+  /** A table can end partway through an intermediate page while the next body
+   * block starts on a later page. Word still lets the user click the open body
+   * area below that table. Materialize ordinary empty paragraphs between the
+   * table and the following block so the requested line becomes editable. */
+  private extendCaretAfterPageTable(x: number, y: number): Caret | null {
+    const handle = this.host.getHandle();
+    const page = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest(".dxw-page") as HTMLElement | null;
+    const surface = page?.firstElementChild as HTMLElement | null;
+    if (!handle || !page || !surface) return null;
+    const rect = surface.getBoundingClientRect();
+    const zoom = this.host.zoom ?? 1;
+    const lx = (x - rect.left) / zoom;
+    const ly = (y - rect.top) / zoom;
+    const bodyTop = parseFloat(page.dataset.bodyTop ?? "0");
+    const bodyBottom = parseFloat(page.dataset.bodyBottom ?? "0");
+    if (ly < bodyTop || ly > bodyBottom) return null;
+    if (this.nearestCaret(x, y, "body")) return null;
+
+    const table = handle.grips
+      .filter((grip) => {
+        if (grip.item.axis !== "move" || grip.el.parentElement !== surface) return false;
+        if (ly <= grip.item.y2 + 1 || lx < grip.item.x || lx > (grip.item.x2 ?? grip.item.x)) return false;
+        const parent = this.host.doc.findParentOf(grip.item.tbl);
+        if (!parent || localName(parent.name) !== "body") return false;
+        const tblPr = grip.item.tbl.children.find((child) => localName(child.name) === "tblPr");
+        return tblPr?.children.some((child) => localName(child.name) === "tblpPr") !== true;
+      })
+      .sort((a, b) => b.item.y2 - a.item.y2)[0];
+    if (!table) return null;
+
+    const parent = this.host.doc.findParentOf(table.item.tbl)!;
+    const nearby = handle.bindings
+      .filter((binding) =>
+        binding.el.parentElement === surface &&
+        binding.item.src?.t &&
+        this.regionOf(binding.item.src.t as XmlElement) === "body" &&
+        binding.item.lineTop <= table.item.y2 + 1,
+      )
+      .sort((a, b) => b.item.lineTop - a.item.lineTop)[0];
+    const lineHeight = Math.max(1, nearby?.item.lineHeight ?? 16);
+    const lineCount = Math.max(1, Math.round((ly - table.item.y2) / lineHeight) + 1);
+    const w = table.item.tbl.name.includes(":")
+      ? table.item.tbl.name.slice(0, table.item.tbl.name.indexOf(":") + 1)
+      : "";
+    const paragraphs: XmlElement[] = [];
+    let targetText: XmlElement | null = null;
+    for (let i = 0; i < lineCount; i++) {
+      const created = emptyParagraphLike(table.item.tbl);
+      if (i === 0) {
+        // A structurally bare paragraph immediately after a table is the
+        // mandatory table-end mark and intentionally collapses in layout.
+        // pPr identifies this one as authored click-and-type space.
+        created.paragraph.children.unshift({ name: `${w}pPr`, attrs: {}, children: [], text: "" });
+      }
+      paragraphs.push(created.paragraph);
+      targetText = created.text;
+    }
+
+    this.host.history?.checkpoint();
+    parent.children.splice(parent.children.indexOf(table.item.tbl) + 1, 0, ...paragraphs);
+    this.pendingClickTypeCheckpoint = true;
+    this.host.doc.refresh();
+    this.host.rerender(undefined, "global");
+    const binding = targetText ? this.host.getHandle()?.bindingsByText.get(targetText)?.[0] : undefined;
+    if (!targetText || !binding?.item.src) return null;
+    this.caret = { t: targetText, run: binding.item.src.run, offset: 0 };
+    this.focusText();
+    return this.caret;
+  }
+
+  /** Materialize Word's click-and-type position below a moved floating table. */
+  private extendCaretBelowFloatingTable(caret: Caret, x: number, y: number): Caret | null {
+    const handle = this.host.getHandle();
+    const page = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest(".dxw-page") as HTMLElement | null;
+    const surface = page?.firstElementChild as HTMLElement | null;
+    if (!handle || !surface) return null;
+    const rect = surface.getBoundingClientRect();
+    const zoom = this.host.zoom ?? 1;
+    const ly = (y - rect.top) / zoom;
+    const binding = handle.bindings.find(
+      (candidate) => candidate.el.parentElement === surface && candidate.item.src?.t === caret.t,
+    );
+    if (!binding) return null;
+
+    const paragraph = paragraphOf(this.host.doc, caret.t);
+    const parent = paragraph ? this.host.doc.findParentOf(paragraph) : undefined;
+    if (!paragraph || !parent || localName(parent.name) !== "body") return null;
+    const paragraphIndex = parent.children.indexOf(paragraph);
+    let previousBlock: XmlElement | undefined;
+    for (let i = paragraphIndex - 1; i >= 0; i--) {
+      const name = localName(parent.children[i].name);
+      if (name === "p" || name === "tbl") {
+        previousBlock = parent.children[i];
+        break;
+      }
+    }
+    if (!previousBlock || localName(previousBlock.name) !== "tbl") return null;
+
+    const floating = handle.grips
+      .filter((grip) => {
+        if (grip.item.axis !== "move" || grip.el.parentElement !== surface || grip.item.tbl !== previousBlock) return false;
+        const tblPr = grip.item.tbl.children.find((child) => localName(child.name) === "tblPr");
+        const positioned = tblPr?.children.some((child) => localName(child.name) === "tblpPr") === true;
+        return positioned && ly > grip.item.y2 + 1 && binding.item.lineTop <= grip.item.y2 + 1;
+      })
+      .sort((a, b) => b.item.y2 - a.item.y2)[0];
+    if (!floating) return null;
+
+    const lineHeight = Math.max(1, binding.item.lineHeight);
+    const targetTop = Math.max(floating.item.y2 + 1, ly);
+    const delta = targetTop - binding.item.lineTop;
+    if (delta <= 0) return caret;
+    const parsed = this.host.doc.sections
+      .flatMap((section) => section.blocks)
+      .find((block) => block.type === "paragraph" && block.src === paragraph);
+    const currentBefore = parsed?.type === "paragraph"
+      ? this.host.doc.effectiveParaProps(parsed).spacingBefore ?? 0
+      : 0;
+    const w = paragraph.name.includes(":") ? paragraph.name.slice(0, paragraph.name.indexOf(":") + 1) : "";
+    let pPr = paragraph.children.find((child) => localName(child.name) === "pPr");
+    if (!pPr) {
+      pPr = { name: `${w}pPr`, attrs: {}, children: [], text: "" };
+      paragraph.children.unshift(pPr);
+    }
+    let spacing = pPr.children.find((child) => localName(child.name) === "spacing");
+    if (!spacing) {
+      spacing = { name: `${w}spacing`, attrs: {}, children: [], text: "" };
+      pPr.children.push(spacing);
+    }
+    const beforeKey = Object.keys(spacing.attrs).find((key) => localName(key) === "before") ?? `${w}before`;
+    const autoKey = Object.keys(spacing.attrs).find((key) => localName(key) === "beforeAutospacing");
+    this.host.history?.checkpoint();
+    spacing.attrs[beforeKey] = String(Math.round(pxToTwips(currentBefore + delta)));
+    if (autoKey) delete spacing.attrs[autoKey];
+    this.pendingClickTypeCheckpoint = true;
+    this.host.doc.refresh();
+    this.host.rerender(undefined, "global");
+    return caret;
+  }
+
+  /** Word-style click-and-type: clicking below the final body line on a page
+   * creates the intervening empty paragraphs so vertical arrows visit every
+   * visible line instead of jumping across synthetic paragraph spacing. */
+  private extendCaretIntoBodyWhitespace(caret: Caret, x: number, y: number, checkpoint = true): Caret | null {
+    const handle = this.host.getHandle();
+    const page = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest(".dxw-page") as HTMLElement | null;
+    const surface = page?.firstElementChild as HTMLElement | null;
+    if (!handle || !page || !surface) return null;
+    const rect = surface.getBoundingClientRect();
+    const zoom = this.host.zoom ?? 1;
+    const ly = (y - rect.top) / zoom;
+    const bodyTop = parseFloat(page.dataset.bodyTop ?? "0");
+    const bodyBottom = parseFloat(page.dataset.bodyBottom ?? "0");
+    if (ly < bodyTop || ly > bodyBottom) return null;
+
+    const paragraph = paragraphOf(this.host.doc, caret.t);
+    const parent = paragraph ? this.host.doc.findParentOf(paragraph) : undefined;
+    if (!paragraph || !parent || localName(parent.name) !== "body") return null;
+    const endText = lastTextOf(paragraph);
+    if (!endText) return null;
+
+    const binding = (handle.bindingsByText.get(endText) ?? [])
+      .filter((candidate) => candidate.el.parentElement === surface && candidate.item.src)
+      .sort((a, b) => b.item.lineTop - a.item.lineTop)[0];
+    if (!binding) return null;
+    const lineHeight = Math.max(1, binding.item.lineHeight);
+    if (ly <= binding.item.lineTop + lineHeight / 2) return null;
+    const hasLaterLine = handle.bindings.some((candidate) =>
+      candidate.el.parentElement === surface &&
+      candidate.item.src?.t &&
+      this.regionOf(candidate.item.src.t as XmlElement) === "body" &&
+      candidate.item.lineTop > binding.item.lineTop + lineHeight / 2,
+    );
+    if (hasLaterLine) return null;
+    const lineCount = Math.max(1, Math.round((ly - binding.item.lineTop) / lineHeight));
+
+    if (checkpoint) this.host.history?.checkpoint();
+    this.caret = {
+      t: endText,
+      run: binding.item.src!.run,
+      offset: endText.text.length,
+      bias: endText.text.length > 0 ? "end" : undefined,
+    };
+    const splitWasList = (() => {
+      const pPr = paragraph.children.find((child) => localName(child.name) === "pPr");
+      const style = pPr?.children.find((child) => localName(child.name) === "pStyle");
+      return !!pPr?.children.some((child) => localName(child.name) === "numPr") ||
+        !!resolveParagraphStyleChain(this.host.doc.styles, attr(style, "val"), false).pPr.numbering;
+    })();
+    const split = this.splitParagraphCore();
+    if (!split) return null;
+    if (splitWasList) clearListParagraphFormatting(this.host.doc, split.after);
+    const hasPageBreak = (element: XmlElement): boolean =>
+      (localName(element.name) === "br" && attr(element, "type") === "page") ||
+      element.children.some(hasPageBreak);
+    const insertBeforeTrailingBreak = hasPageBreak(split.after);
+    const afterSources: XmlElement[] = insertBeforeTrailingBreak ? [] : [split.after];
+    const w = split.after.name.includes(":") ? split.after.name.slice(0, split.after.name.indexOf(":") + 1) : "";
+    const templatePPr = split.after.children.find((child) => localName(child.name) === "pPr");
+    const templateRun = split.after.children.find((child) =>
+      localName(child.name) === "r" && child.children.includes(this.caret!.t)
+    );
+    const templateRPr = templateRun?.children.find((child) => localName(child.name) === "rPr");
+    let previous = insertBeforeTrailingBreak ? split.before : split.after;
+    let caretSource = split.after;
+    for (let i = 1; i < lineCount; i++) {
+      if (this.suggesting && previous !== split.before) markParagraphGlyph(previous, "ins", this.revMeta());
+      const t: XmlElement = {
+        name: this.caret!.t.name,
+        attrs: { ...this.caret!.t.attrs, "xml:space": "preserve" },
+        children: [],
+        text: "",
+      };
+      const run: XmlElement = {
+        name: templateRun?.name ?? `${w}r`,
+        attrs: { ...(templateRun?.attrs ?? {}) },
+        children: [...(templateRPr ? [cloneXml(templateRPr)] : []), t],
+        text: "",
+      };
+      const paragraph: XmlElement = {
+        name: split.after.name,
+        attrs: {},
+        children: [...(templatePPr ? [cloneXml(templatePPr)] : []), run],
+        text: "",
+      };
+      const previousIndex = parent.children.indexOf(previous);
+      parent.children.splice(previousIndex + 1, 0, paragraph);
+      afterSources.push(paragraph);
+      previous = paragraph;
+      caretSource = paragraph;
+      this.caret = { t, run: caret.run, offset: 0 };
+    }
+    if (insertBeforeTrailingBreak) afterSources.push(split.after);
+    const reparsed = this.host.doc.reparseDirectBodyParagraphSplits(split.before, afterSources);
+    if (reparsed) {
+      const caretParagraph = reparsed[afterSources.indexOf(caretSource) + 1];
+      for (const child of caretParagraph.children) {
+        const runs = child.type === "run" ? [child] : child.runs;
+        const run = runs.find((candidate) =>
+          candidate.content.some((content) => content.kind === "text" && content.srcT === this.caret!.t),
+        );
+        if (run) {
+          this.caret!.run = run;
+          break;
+        }
+      }
+      invalidateParagraphSignature(split.before);
+      for (const source of afterSources) invalidateParagraphSignature(source);
+    }
+    this.pendingClickTypeCheckpoint = true;
+    this.commit(false, "local", !!reparsed);
+    this.focusText();
+    return this.caret;
+  }
+
+  private caretFromPoint(x: number, y: number): Caret | null {
+    const doc = document as Document & {
+      caretRangeFromPoint?: (x: number, y: number) => Range | null;
+      caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+    };
+    let node: Node | null = null;
+    let offset = 0;
+    if (doc.caretRangeFromPoint) {
+      const range = doc.caretRangeFromPoint(x, y);
+      if (range) {
+        node = range.startContainer;
+        offset = range.startOffset;
+      }
+    } else if (doc.caretPositionFromPoint) {
+      const pos = doc.caretPositionFromPoint(x, y);
+      if (pos) {
+        node = pos.offsetNode;
+        offset = pos.offset;
+      }
+    }
+    if (!node) return null;
+    const el = node.nodeType === Node.TEXT_NODE ? node.parentElement : (node as HTMLElement);
+    // Small-caps reduced segments nest their text in an inner sizing span;
+    // the binding element is its parent.
+    const binding = this.host
+      .getHandle()
+      ?.bindings.find((b) => b.el === el || (el !== null && b.el === el.parentElement));
+    if (!binding?.item.src?.t) return null;
+    // caretRangeFromPoint snaps to the nearest TEXT node, which jumps to a
+    // different cell when the click lands in an empty cell (its zero-width
+    // anchor is not a caret target). It can also jump sideways to a repeated
+    // header line number when the body is blank. Reject an answer outside the
+    // element rect - nearestCaret's geometry then picks the correct region.
+    const r = binding.el.getBoundingClientRect();
+    if (x < r.left - 4 || x > r.right + 4 || y < r.top - 4 || y > r.bottom + 4) return null;
+    const local = Math.min(offset, binding.item.text.length);
+    return {
+      t: binding.item.src.t,
+      run: binding.item.src.run,
+      offset: binding.item.src.offset + local,
+      // A click resolving to this span's END means "after its last char":
+      // stay on this line (matters when the next span sits on the next line).
+      bias: local === binding.item.text.length && binding.item.text.length > 0 ? "end" : undefined,
+    };
+  }
+
+  private dismissTextContextMenu = (): void => {
+    this.textContextMenu?.remove();
+    this.textContextMenu = null;
+    document.removeEventListener("mousedown", this.onContextMenuDocumentMouseDown);
+  };
+
+  private onContextMenuDocumentMouseDown = (event: MouseEvent): void => {
+    if (!this.textContextMenu?.contains(event.target as Node)) this.dismissTextContextMenu();
+  };
+
+  private onContextMenu = (event: MouseEvent): void => {
+    const target = event.target as HTMLElement | null;
+    if (!target?.closest('[data-dxw-item-kind="text"]')) return;
+    const caret = this.caretFromPoint(event.clientX, event.clientY);
+    if (!caret || (this.regionOf(caret.t) === "hf") !== this.inHeaderFooter) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.dismissTextContextMenu();
+    if (!this.hasSelection()) {
+      this.caret = caret;
+      this.selectWordAt(caret);
+    }
+
+    // A host that renders its own menus takes over here: the selection has been
+    // normalized and the native menu suppressed, so it only has to show its menu.
+    if (this.host.suppressContextMenu) {
+      this.host.onContextMenuRequest?.({
+        x: event.clientX,
+        y: event.clientY,
+        hasSelection: this.hasSelection(),
+        inHeaderFooter: this.inHeaderFooter,
+      });
+      return;
+    }
+
+    const menu = document.createElement("div");
+    menu.dataset.dxwTextContextMenu = "1";
+    menu.setAttribute("role", "menu");
+    menu.style.cssText =
+      `position:fixed;left:${event.clientX}px;top:${event.clientY}px;z-index:2147483647;min-width:210px;` +
+      "padding:5px;background:#fff;border:1px solid #dadce0;border-radius:8px;box-shadow:0 4px 18px rgba(0,0,0,.2);" +
+      "font:13px system-ui,sans-serif;color:#202124;";
+    const isApplePlatform = /Mac|iPhone|iPad/.test(navigator.platform);
+    const mod = isApplePlatform ? "⌘" : "Ctrl+";
+    const item = (label: string, shortcut: string, disabled: boolean, action: () => void): void => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.disabled = disabled;
+      button.setAttribute("role", "menuitem");
+      button.style.cssText =
+        "display:flex;width:100%;align-items:center;justify-content:space-between;gap:24px;border:0;border-radius:5px;" +
+        `padding:7px 9px;background:transparent;color:${disabled ? "#9aa0a6" : "#202124"};cursor:${disabled ? "default" : "pointer"};`;
+      const name = document.createElement("span");
+      name.textContent = label;
+      const keys = document.createElement("span");
+      keys.textContent = shortcut;
+      keys.style.color = "#5f6368";
+      keys.style.fontSize = "11px";
+      button.append(name, keys);
+      button.addEventListener("mouseenter", () => {
+        if (!button.disabled) button.style.background = "#f1f3f4";
+      });
+      button.addEventListener("mouseleave", () => {
+        button.style.background = "transparent";
+      });
+      button.addEventListener("click", () => {
+        if (button.disabled) return;
+        this.dismissTextContextMenu();
+        action();
+      });
+      menu.appendChild(button);
+    };
+    const separator = (): void => {
+      const line = document.createElement("div");
+      line.style.cssText = "height:1px;background:#e8eaed;margin:4px 2px;";
+      menu.appendChild(line);
+    };
+    const selectedText = selectionTextLogical(this.host.doc, this.getSelectionSegments());
+    const clipboard = navigator.clipboard;
+    const copy = (): Promise<void> => clipboard.writeText(selectedText);
+    item("Copy", `${mod}C`, !selectedText || !clipboard?.writeText, () => void copy());
+    item("Cut", `${mod}X`, !selectedText || !clipboard?.writeText, () => {
+      void copy().then(() => {
+        this.host.history?.checkpoint();
+        this.removeSelectedText();
+        this.commit();
+      });
+    });
+    item("Paste", `${mod}V`, !clipboard?.readText, () => {
+      void clipboard.readText().then((text) => {
+        if (text) this.insertText(text);
+      });
+    });
+    separator();
+    item("Bold", `${mod}B`, !selectedText, () => this.host.onFormatShortcut?.("bold"));
+    item("Italic", `${mod}I`, !selectedText, () => this.host.onFormatShortcut?.("italic"));
+    item("Underline", `${mod}U`, !selectedText, () => this.host.onFormatShortcut?.("underline"));
+    separator();
+    item("Link…", `${mod}K`, !selectedText, () => this.host.onTextCommand?.("link"));
+    item("New comment…", isApplePlatform ? "⌘⌥A" : "Ctrl+Alt+M", !selectedText, () => this.host.onTextCommand?.("comment"));
+    item("Bulleted list", `${mod}Shift+L`, false, () => this.host.onTextCommand?.("bullet"));
+    item("Numbered list", `${mod}Shift+7`, false, () => this.host.onTextCommand?.("number"));
+    separator();
+    item("Align left", `${mod}L`, false, () => this.host.onTextCommand?.("alignLeft"));
+    item("Center", `${mod}E`, false, () => this.host.onTextCommand?.("alignCenter"));
+    item("Align right", `${mod}R`, false, () => this.host.onTextCommand?.("alignRight"));
+    item("Justify", `${mod}J`, false, () => this.host.onTextCommand?.("justify"));
+    separator();
+    item("Select all", `${mod}A`, false, () => this.selectAll());
+
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(6, Math.min(event.clientX, window.innerWidth - rect.width - 6))}px`;
+    menu.style.top = `${Math.max(6, Math.min(event.clientY, window.innerHeight - rect.height - 6))}px`;
+    this.textContextMenu = menu;
+    setTimeout(() => document.addEventListener("mousedown", this.onContextMenuDocumentMouseDown), 0);
+  };
+
+  // ---------- keyboard ----------
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    // IME composition owns the keystream until compositionend delivers the
+    // final text (keydown arrives as isComposing / legacy keyCode 229).
+    if (this.composing || e.isComposing || e.keyCode === 229) return;
+    if ((this.pendingClickTypeCheckpoint || this.clickTypeCheckpointUntil > 0) &&
+        (e.key.length !== 1 || e.metaKey || e.ctrlKey || e.altKey)) {
+      this.pendingClickTypeCheckpoint = false;
+      this.clickTypeCheckpointUntil = 0;
+    }
+    if (this.textContextMenu) {
+      if (e.key === "Escape") e.preventDefault();
+      this.dismissTextContextMenu();
+      if (e.key === "Escape") return;
+    }
+    if (e.key === "Escape" && this.drawingTool) {
+      e.preventDefault();
+      this.setDrawingTool(null);
+      return;
+    }
+    if (e.key === "Escape" && this.selectedInkGroup) {
+      e.preventDefault();
+      this.deselectInkGroup();
+      return;
+    }
+    if (e.key === "Escape" && this.textboxStory) {
+      e.preventDefault();
+      this.exitTextboxStory(true);
+      return;
+    }
+    if (e.key === "Escape" && this.inHeaderFooter) {
+      e.preventDefault();
+      this.exitHeaderFooter();
+      return;
+    }
+    if (this.selectedImage && this.selectedSmartArtNodeIndex !== null && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        this.editSmartArtNodeText(this.selectedImage.src, this.selectedSmartArtNodeIndex);
+        return;
+      }
+      if (e.key.length === 1) {
+        e.preventDefault();
+        this.editSmartArtNodeText(this.selectedImage.src, this.selectedSmartArtNodeIndex, e.key);
+        return;
+      }
+    }
+    // A handled caret command should make the insertion point visible even
+    // when it becomes a no-op at a document or line boundary.
+    if (this.caret && (e.key === "Backspace" || e.key === "Delete" || e.key.startsWith("Arrow"))) {
+      this.positionCaret();
+    }
+    // A selected image is deleted by Backspace/Delete regardless of caret
+    // state (selecting an image hides the caret).
+    if ((e.key === "Backspace" || e.key === "Delete") && this.selectedInkGroup) {
+      e.preventDefault();
+      this.deleteSelectedInkGroup();
+      return;
+    }
+    if ((e.key === "Backspace" || e.key === "Delete") && this.selectedImage) {
+      e.preventDefault();
+      this.deleteSelectedImage();
+      return;
+    }
+    if (this.selectedImage && e.key === "Escape") {
+      e.preventDefault();
+      this.deselectImage();
+      return;
+    }
+    // A selected watermark: Backspace/Delete removes it, Escape deselects.
+    if ((e.key === "Backspace" || e.key === "Delete") && this.selectedWordArt) {
+      e.preventDefault();
+      this.deleteSelectedWordArt();
+      return;
+    }
+    if (this.selectedWordArt && e.key === "Escape") {
+      e.preventDefault();
+      this.deselectWordArt();
+      return;
+    }
+    // Arrow keys nudge a lassoed ink group together (Word: 1px, Shift: 10px).
+    if (this.selectedInkGroup && e.key.startsWith("Arrow")) {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+      const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+      const sources = this.selectedInkGroup.sources;
+      this.host.history?.checkpoint();
+      let changed = false;
+      for (const src of sources) changed = adjustFloatingPosition(this.host.doc, src, dx, dy) || changed;
+      if (changed) {
+        this.host.rerender(undefined, "global");
+        this.reselectInkGroup(sources);
+      }
+      return;
+    }
+    // Arrow keys nudge a selected floating image (Word: 1px, Shift: 10px).
+    if (this.selectedImage && e.key.startsWith("Arrow") && isFloatingDrawing(this.selectedImage.src)) {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+      const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+      const src = this.selectedImage.src;
+      this.host.history?.checkpoint();
+      if (adjustFloatingPosition(this.host.doc, src, dx, dy)) {
+        this.host.rerender();
+        this.reselectImage(src);
+      }
+      return;
+    }
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && this.caret) {
+      // Word: Cmd/Ctrl+Enter inserts a page break; adding Shift inserts a
+      // column break.
+      e.preventDefault();
+      this.host.history?.checkpoint();
+      const destination = insertBreakAt(this.host.doc, this.caret.t, this.caret.offset, e.shiftKey ? "column" : "page");
+      if (destination) {
+        this.caret = { ...this.caret, ...destination };
+        this.commit();
+      }
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      this.applyHistory(e.shiftKey ? "redo" : "undo");
+      return;
+    }
+    if (e.ctrlKey && e.key.toLowerCase() === "y") {
+      e.preventDefault();
+      this.applyHistory("redo");
+      return;
+    }
+    // Tab inside a table moves to the next cell (Shift+Tab previous), wrapping
+    // across rows; Tab in the last cell appends a new row. This takes priority
+    // over list-indent and never inserts a literal tab character. Checked
+    // before the list handler because a list can live inside a table cell.
+    if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey && this.caret) {
+      const dest = advanceCell(this.host.doc, this.caret.t, e.shiftKey ? -1 : 1);
+      if (dest) {
+        e.preventDefault();
+        this.host.history?.checkpoint();
+        this.clearSelection();
+        this.caret = { t: dest.t, run: this.caret.run, offset: 0 };
+        this.commit();
+        return;
+      }
+    }
+    // Tab in a list item steps its level (Shift-Tab promotes) - Word UX.
+    if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey && this.caret) {
+      if (listTypeAt(this.host.doc, this.caret.t)) {
+        e.preventDefault();
+        this.host.history?.checkpoint();
+        if (setListLevel(this.host.doc, [this.caret.t], e.shiftKey ? -1 : 1)) {
+          this.commit();
+        }
+        return;
+      }
+    }
+    const meta = e.metaKey || e.ctrlKey;
+    // Word: Ctrl+Alt+M (Windows) / Cmd+Option+A (Mac) adds a comment.
+    const isApplePlatform = /Mac|iPhone|iPad/.test(navigator.platform);
+    if (
+      isApplePlatform
+        ? e.metaKey && e.altKey && e.key.toLowerCase() === "a"
+        : e.ctrlKey && e.altKey && e.key.toLowerCase() === "m"
+    ) {
+      e.preventDefault();
+      if (this.hasSelection()) this.host.onTextCommand?.("comment");
+      return;
+    }
+    // Word parity: Ctrl/Cmd+Alt+1..6 apply Heading 1..6; +0 back to Normal.
+    if (meta && e.altKey && /^[0-6]$/.test(e.key)) {
+      e.preventDefault();
+      this.host.onStyleShortcut?.(e.key === "0" ? null : `Heading${e.key}`);
+      return;
+    }
+    if (meta && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if (k === "a") {
+        e.preventDefault();
+        this.selectAll();
+        return;
+      }
+      if (k === "b" || k === "i" || k === "u") {
+        if (this.hasSelection()) {
+          e.preventDefault();
+          this.host.onFormatShortcut?.(k === "b" ? "bold" : k === "i" ? "italic" : "underline");
+        }
+        return;
+      }
+      if (!e.shiftKey && k === "k") {
+        e.preventDefault();
+        if (this.hasSelection()) this.host.onTextCommand?.("link");
+        return;
+      }
+      if (e.shiftKey && (k === "l" || k === "8")) {
+        e.preventDefault();
+        this.host.onTextCommand?.("bullet");
+        return;
+      }
+      if (e.shiftKey && k === "7") {
+        e.preventDefault();
+        this.host.onTextCommand?.("number");
+        return;
+      }
+      if (!e.shiftKey && (k === "l" || k === "e" || k === "r" || k === "j")) {
+        e.preventDefault();
+        this.host.onTextCommand?.(
+          k === "l" ? "alignLeft" : k === "e" ? "alignCenter" : k === "r" ? "alignRight" : "justify",
+        );
+        return;
+      }
+      // Cmd+Left/Right = line edge; Cmd+Up/Down = adjacent paragraph start.
+      if (e.key.startsWith("Arrow")) {
+        e.preventDefault();
+        const extend = e.shiftKey;
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          this.moveFocus((pt) => this.lineEdgePoint(pt, e.key === "ArrowLeft" ? "start" : "end"), extend);
+        } else {
+          this.moveFocus((pt) => this.paragraphPoint(pt, e.key === "ArrowUp" ? -1 : 1), extend);
+        }
+        this.revealCaret();
+        return;
+      }
+      return; // other shortcuts pass through (undo handled above, copy/cut above)
+    }
+    if (e.altKey) return;
+    const hasRange = this.hasSelection();
+    if (!this.caret && !hasRange) return;
+
+    if (e.key.length === 1) {
+      e.preventDefault();
+      this.insertText(e.key);
+    } else if (e.key === "Backspace") {
+      e.preventDefault();
+      this.deleteContents(hasRange ? undefined : -1);
+      this.revealCaret();
+    } else if (e.key === "Delete") {
+      e.preventDefault();
+      this.deleteContents(hasRange ? undefined : 1);
+      this.revealCaret();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      this.splitParagraph();
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      const delta = e.key === "ArrowLeft" ? -1 : 1;
+      if (e.shiftKey) this.moveFocus((pt) => this.stepPoint(pt, delta), true);
+      else if (this.hasSelection()) {
+        // Collapse to the corresponding edge, like every editor.
+        const segs = this.getSelectionSegments();
+        const edge = delta === -1 ? segs[0] : segs[segs.length - 1];
+        if (edge?.t) {
+          this.clearSelection();
+          this.caret = {
+            t: edge.t as XmlElement,
+            run: this.caret?.run ?? ({} as Caret["run"]),
+            offset: delta === -1 ? edge.start : edge.end,
+          };
+          this.positionCaret();
+        }
+      } else if (this.caret) this.moveCaret(delta);
+    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      const dir = e.key === "ArrowUp" ? -1 : 1;
+      if (e.shiftKey) this.moveFocus((pt) => this.stepPointVertically(pt, dir as -1 | 1), true);
+      else if (this.caret) this.moveCaretVertically(dir as -1 | 1);
+    } else if (e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      this.moveFocus((pt) => this.lineEdgePoint(pt, e.key === "Home" ? "start" : "end"), e.shiftKey);
+    }
+  };
+
+  /** Move to the visually adjacent line, keeping the horizontal position.
+   * Structural, not probe-based: a caret in a trailing table row or before a
+   * page gap must still reach the next line however far away it paints. */
+  private moveCaretVertically(dir: -1 | 1): void {
+    const handle = this.host.getHandle();
+    const rect = this.caretEl.getBoundingClientRect();
+    if (!handle || (rect.width === 0 && rect.height === 0)) return;
+    const surface = this.caretEl.parentElement;
+    if (!surface) return;
+    const caretTopIn = parseFloat(this.caretEl.style.top || "0");
+    const caretXIn = parseFloat(this.caretEl.style.left || "0");
+
+    const pages = Array.from(handle.root.querySelectorAll<HTMLElement>(".dxw-page"));
+    type Line = { page: number; top: number; bindings: TextBinding[] };
+    const lines = new Map<string, Line>();
+    for (const b of handle.bindings) {
+      if (!b.item.src?.t) continue;
+      if (!this.inActiveRegion(b.item.src.t as XmlElement)) continue;
+      const pageEl = b.el.closest(".dxw-page") as HTMLElement | null;
+      const page = pageEl ? pages.indexOf(pageEl) : -1;
+      if (page < 0) continue;
+      const key = `${page}:${Math.round(b.item.lineTop)}`;
+      let line = lines.get(key);
+      if (!line) {
+        line = { page, top: b.item.lineTop, bindings: [] };
+        lines.set(key, line);
+      }
+      line.bindings.push(b);
+    }
+    const ordered = [...lines.values()].sort((a, b) => a.page - b.page || a.top - b.top);
+    if (ordered.length === 0) return;
+    const curPage = pages.indexOf(surface.closest(".dxw-page") as HTMLElement);
+    // The caret's own line: same page, vertical span containing the caret top
+    // (fall back to the nearest line on the page).
+    let curIdx = -1;
+    let bestD = Infinity;
+    ordered.forEach((l, i) => {
+      if (l.page !== curPage) return;
+      const h = l.bindings[0]?.item.lineHeight ?? 16;
+      const contained = caretTopIn >= l.top - 2 && caretTopIn <= l.top + h + 2;
+      // Adjacent lines can overlap by a few px (glyph boxes vs pitch): among
+      // containing lines, the one whose top is nearest the caret's wins.
+      const dd = contained ? Math.abs(caretTopIn - l.top) : 1000 + Math.abs(l.top + h / 2 - caretTopIn);
+      if (dd < bestD) {
+        bestD = dd;
+        curIdx = i;
+      }
+    });
+    const target = ordered[curIdx + dir];
+    if (!target) return;
+    // Nearest binding horizontally on the target line.
+    let best: TextBinding | null = null;
+    let bestDx = Infinity;
+    for (const b of target.bindings) {
+      const x0 = b.item.x;
+      const x1 = b.item.x + b.item.width;
+      const dx = caretXIn < x0 ? x0 - caretXIn : caretXIn > x1 ? caretXIn - x1 : 0;
+      if (dx < bestDx) {
+        bestDx = dx;
+        best = b;
+      }
+    }
+    if (!best?.item.src) return;
+    const within = Math.max(0, Math.min(1, (caretXIn - best.item.x) / Math.max(best.item.width, 1)));
+    const local = Math.round(within * best.item.text.length);
+    const offset = best.item.src.offset + local;
+    this.caret = {
+      t: best.item.src.t as XmlElement,
+      run: best.item.src.run,
+      offset,
+      bias: local === best.item.text.length && best.item.text.length > 0 ? "end" : undefined,
+    };
+    this.positionCaret();
+  }
+
+  // ---------- edit operations ----------
+
+  /** Current caret target (durable w:t element + offset), for block commands. */
+  getCaretTarget(): { t: XmlElement; offset: number } | null {
+    return this.caret ? { t: this.caret.t, offset: this.caret.offset } : null;
+  }
+
+  applyHistory(kind: "undo" | "redo"): void {
+    const h = this.host.history;
+    if (!h) return;
+    const changed = kind === "undo" ? h.undo() : h.redo();
+    if (!changed) return;
+    const textChanges = h.lastTextChanges;
+    if (textChanges) {
+      const blocks = new Set<XmlElement>();
+      const paragraphs = new Set<XmlElement>();
+      let synced = true;
+      let repeated = false;
+      for (const t of textChanges) {
+        const paragraph = paragraphOf(this.host.doc, t);
+        const block = topLevelBlockOf(this.host.doc, t);
+        if (!paragraph || !block) {
+          synced = false;
+          break;
+        }
+        paragraphs.add(paragraph);
+        blocks.add(block);
+        repeated ||= this.regionOf(t) === "hf";
+      }
+      if (synced && blocks.size === 1) {
+        for (const paragraph of paragraphs) invalidateParagraphSignature(paragraph);
+        const block = blocks.values().next().value as XmlElement;
+        this.host.rerender(repeated ? undefined : block, repeated ? "global" : "local", repeated ? undefined : textChanges[0]);
+        this.applyHfChrome();
+        this.positionCaret();
+        return;
+      }
+      // The XML leaves were restored in place, but an offscreen or multi-block
+      // history change cannot use the single-block incremental fast path.
+      this.host.doc.refresh();
+    }
+    this.host.rerender();
+    this.positionCaret();
+  }
+
+  // ---------- suggesting mode (tracked changes editing) ----------
+
+  /** Turn suggesting mode on/off. When on, every edit records as an OOXML
+   * revision and the view switches to markup so the suggestion shows live;
+   * turning off restores the prior revision view. `author` stamps w:author. */
+  setSuggesting(on: boolean, author?: string): void {
+    if (author) this.revisionAuthor = author;
+    if (on === this.suggesting) return;
+    this.suggesting = on;
+    this.dismissSuggestionPopover();
+    if (on) {
+      this.viewBeforeSuggesting = this.host.doc.revisionView;
+      if (this.host.doc.revisionView !== "markup") {
+        this.host.doc.setRevisionView("markup");
+        this.host.rerender();
+        this.positionCaret();
+      }
+    } else if (this.viewBeforeSuggesting && this.viewBeforeSuggesting !== this.host.doc.revisionView) {
+      this.host.doc.setRevisionView(this.viewBeforeSuggesting);
+      this.host.rerender();
+      this.positionCaret();
+    }
+  }
+
+  isSuggesting(): boolean {
+    return this.suggesting;
+  }
+
+  private revMeta(): RevisionMeta {
+    return {
+      author: this.revisionAuthor,
+      date: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+      nextId: () => this.host.doc.nextRevisionId(),
+    };
+  }
+
+  /** True when `t` sits inside a w:del authored by the current suggester
+   * (its content is already struck; a delete should skip past it). */
+  private inOwnDeletion(t: XmlElement): boolean {
+    const ref = revisionForText(this.host.doc, t);
+    return ref?.kind === "deletion" && ref.author === this.revisionAuthor;
+  }
+
+  /** The revision (run-level ins/del, or the caret paragraph's mark) at the
+   * caret, for accept/reject. */
+  revisionAtCaret(): RevisionRef | null {
+    const caret = this.caret;
+    if (!caret) return null;
+    const run = revisionForText(this.host.doc, caret.t);
+    if (run) return run;
+    // A paragraph-mark revision when the caret sits at the end of its line.
+    const pEl = paragraphOf(this.host.doc, caret.t);
+    if (pEl) {
+      const insMark = paragraphGlyphRevision(pEl, "ins");
+      if (insMark) return { el: insMark, kind: "markInsertion", paragraph: pEl };
+      const delMark = paragraphGlyphRevision(pEl, "del");
+      if (delMark) return { el: delMark, kind: "markDeletion", paragraph: pEl };
+    }
+    return null;
+  }
+
+  /** Accept (keep insertion / drop deletion) the given revision, or the one at
+   * the caret. Re-renders and returns whether anything changed. */
+  acceptRevisionRef(ref?: RevisionRef): boolean {
+    const target = ref ?? this.revisionAtCaret();
+    if (!target) return false;
+    this.host.history?.checkpoint();
+    if (!acceptRevision(this.host.doc, target)) return false;
+    this.dismissSuggestionPopover();
+    this.host.rerender();
+    this.positionCaret();
+    this.notifySelection();
+    return true;
+  }
+
+  /** Reject (drop insertion / restore deletion) the given revision, or the one
+   * at the caret. */
+  rejectRevisionRef(ref?: RevisionRef): boolean {
+    const target = ref ?? this.revisionAtCaret();
+    if (!target) return false;
+    this.host.history?.checkpoint();
+    if (!rejectRevision(this.host.doc, target)) return false;
+    this.dismissSuggestionPopover();
+    this.host.rerender();
+    this.positionCaret();
+    this.notifySelection();
+    return true;
+  }
+
+  /** How many tracked changes the document currently holds. */
+  revisionCount(): number {
+    return collectRevisions(this.host.doc).length;
+  }
+
+  /** Accept every tracked change (one undo step). Returns how many applied. */
+  acceptAllRevisions(): number {
+    this.host.history?.checkpoint();
+    const n = acceptAllRevisions(this.host.doc);
+    if (n === 0) return 0;
+    this.dismissSuggestionPopover();
+    this.host.rerender();
+    this.positionCaret();
+    this.notifySelection();
+    return n;
+  }
+
+  /** Reject every tracked change (one undo step). Returns how many applied. */
+  rejectAllRevisions(): number {
+    this.host.history?.checkpoint();
+    const n = rejectAllRevisions(this.host.doc);
+    if (n === 0) return 0;
+    this.dismissSuggestionPopover();
+    this.host.rerender();
+    this.positionCaret();
+    this.notifySelection();
+    return n;
+  }
+
+  /** Insert text through the normal typing path (selection, undo, suggesting, and relayout). */
+  insertText(text: string): boolean {
+    if (!text || (!this.caret && !this.hasSelection())) return false;
+    const now = Date.now();
+    const joinsClickPlacement = this.pendingClickTypeCheckpoint || now <= this.clickTypeCheckpointUntil;
+    if (!joinsClickPlacement) this.host.history?.checkpoint("typing");
+    this.pendingClickTypeCheckpoint = false;
+    this.clickTypeCheckpointUntil = joinsClickPlacement ? now + 1000 : 0;
+    const textOnly = !this.hasSelection() && !this.suggesting && !!this.caret;
+    if (this.hasSelection()) this.removeSelectedText();
+    this.insertTextCore(text);
+    this.commit(textOnly);
+    return true;
+  }
+
+  /** Insert text at the caret (suggesting-aware) without touching history or
+   * committing — shared by typing and multi-chunk paste. */
+  private insertTextCore(text: string): void {
+    const caret = this.caret;
+    if (!caret) return;
+    // A checkbox content control's glyph is atomic: typing never edits it
+    // (toggle by clicking). Guards against corrupting the w:t inside an SDT.
+    if (checkboxStateElement(caret.run, caret.t)) return;
+    if (this.suggesting) {
+      const nc = insertSuggestedText(this.host.doc, caret.t, caret.offset, text, this.revMeta());
+      if (nc) this.caret = { t: nc.t, run: caret.run, offset: nc.offset, bias: "end" };
+      return;
+    }
+    const t = caret.t;
+    t.text = t.text.slice(0, caret.offset) + text + t.text.slice(caret.offset);
+    caret.offset += text.length;
+    caret.bias = "end";
+  }
+
+  private deleteContents(direction?: -1 | 1): void {
+    if (direction === undefined) {
+      const selectedAll = this.selectedAll;
+      this.host.history?.checkpoint();
+      this.removeSelectedText();
+      this.commit(false, selectedAll ? "global" : "local");
+      return;
+    }
+    const caret = this.caret;
+    if (!caret) return;
+    this.host.history?.checkpoint("deleting");
+    if (this.suggesting) {
+      this.suggestDelete(direction);
+      return;
+    }
+    if (direction === -1) {
+      if (caret.offset === 0) {
+        const pEl = paragraphOf(this.host.doc, caret.t);
+        if (pEl && firstTextOf(pEl) === caret.t) {
+          // Start of paragraph: merge into the previous paragraph.
+          const prev = siblingParagraph(this.host.doc, pEl, -1);
+          if (!prev) return;
+          const junction = lastTextOf(prev);
+          this.host.history?.checkpoint();
+          if (mergeParagraphBackward(this.host.doc, pEl)) {
+            const target = junction && paragraphOf(this.host.doc, junction) ? junction : caret.t;
+            this.caret = { t: target, run: caret.run, offset: target === junction ? target.text.length : 0 };
+            invalidateParagraphSignature(paragraphOf(this.host.doc, target) ?? pEl);
+            this.commit(false, "local", true);
+          }
+          return;
+        }
+        if (!this.stepToNeighbor(-1)) return;
+        this.deleteContents(-1);
+        return;
+      }
+      // A checkbox glyph is atomic: don't let Backspace eat the ballot char
+      // out of an SDT (toggle by clicking instead).
+      if (checkboxStateElement(caret.run, caret.t)) return;
+      // Delete the whole grapheme cluster before the caret (a Devanagari
+      // conjunct, an Arabic base+harakāt, a surrogate pair) — never a lone
+      // combining mark that would leave a broken cluster.
+      const from = graphemeStep(caret.t.text, caret.offset, -1) ?? caret.offset - 1;
+      caret.t.text = caret.t.text.slice(0, from) + caret.t.text.slice(caret.offset);
+      caret.offset = from;
+      caret.bias = "end";
+    } else {
+      if (caret.offset >= caret.t.text.length) {
+        const pEl = paragraphOf(this.host.doc, caret.t);
+        if (pEl && lastTextOf(pEl) === caret.t) {
+          // End of paragraph: merge the next paragraph into this one.
+          const next = siblingParagraph(this.host.doc, pEl, 1);
+          if (!next) return;
+          this.host.history?.checkpoint();
+          if (mergeParagraphBackward(this.host.doc, next)) {
+            invalidateParagraphSignature(pEl);
+            this.commit(false, "local", true);
+          }
+          return;
+        }
+        if (!this.stepToNeighbor(1)) return;
+        this.deleteContents(1);
+        return;
+      }
+      // A checkbox glyph is atomic: Delete never removes the ballot char.
+      if (checkboxStateElement(caret.run, caret.t)) return;
+      // Forward-delete the whole grapheme cluster after the caret.
+      const to = graphemeStep(caret.t.text, caret.offset, 1) ?? caret.offset + 1;
+      caret.t.text = caret.t.text.slice(0, caret.offset) + caret.t.text.slice(to);
+    }
+    this.commit(caret.t.text.length > 0);
+  }
+
+  /** Backspace/Delete in suggesting mode: mark one character (or a paragraph
+   * mark at a boundary) as a tracked deletion instead of removing it. Skips over
+   * text already struck by this author so a repeated press keeps eating real
+   * content in the delete direction. */
+  private suggestDelete(direction: -1 | 1): void {
+    const caret = this.caret;
+    if (!caret) return;
+    const doc = this.host.doc;
+    // Already-struck content: step past it and retry on the next real char.
+    if (this.inOwnDeletion(caret.t)) {
+      if (!this.stepToNeighbor(direction)) return;
+      this.suggestDelete(direction);
+      return;
+    }
+    if (direction === -1) {
+      if (caret.offset === 0) {
+        const pEl = paragraphOf(doc, caret.t);
+        if (pEl && firstTextOf(pEl) === caret.t) {
+          // Start of paragraph: suggest deleting the PREVIOUS paragraph's mark
+          // (a merge). Don't actually join — Word keeps both until accepted.
+          const prev = siblingParagraph(doc, pEl, -1);
+          if (!prev) return;
+          if (paragraphGlyphRevision(prev, "del")) {
+            // Its mark is already struck; move the caret up so a further press
+            // eats the previous paragraph's text.
+            this.stepToNeighbor(-1);
+            this.positionCaret();
+            return;
+          }
+          markParagraphGlyph(prev, "del", this.revMeta());
+          this.commit();
+          return;
+        }
+        if (!this.stepToNeighbor(-1)) return;
+        this.suggestDelete(-1);
+        return;
+      }
+      const c = deleteSuggestedRange(doc, [{ t: caret.t, start: caret.offset - 1, end: caret.offset }], this.revMeta());
+      if (c) this.caret = { t: c.t, run: caret.run, offset: c.offset, bias: "end" };
+      this.commit();
+      return;
+    }
+    // Forward delete.
+    if (caret.offset >= caret.t.text.length) {
+      const pEl = paragraphOf(doc, caret.t);
+      if (pEl && lastTextOf(pEl) === caret.t) {
+        // End of paragraph: suggest deleting THIS paragraph's mark (merge fwd).
+        if (paragraphGlyphRevision(pEl, "del")) {
+          this.stepToNeighbor(1);
+          this.positionCaret();
+          return;
+        }
+        markParagraphGlyph(pEl, "del", this.revMeta());
+        this.commit();
+        return;
+      }
+      if (!this.stepToNeighbor(1)) return;
+      this.suggestDelete(1);
+      return;
+    }
+    const c = deleteSuggestedRange(doc, [{ t: caret.t, start: caret.offset, end: caret.offset + 1 }], this.revMeta());
+    if (c) this.caret = { t: c.t, run: caret.run, offset: c.offset };
+    this.commit();
+  }
+
+  /** Delete the owned selection's text from the XML; caret → start. */
+  private removeSelectedText(): void {
+    if (this.selectedAll && !this.inHeaderFooter && !this.textboxStory && !this.suggesting) {
+      const root = this.host.doc.editableRoots()[0];
+      const body = localName(root.name) === "body"
+        ? root
+        : root.children.find((child) => localName(child.name) === "body");
+      if (body) {
+        const empty = emptyParagraphLike(body);
+        const sectionProperties = body.children.filter(
+          (child) => localName(child.name) === "sectPr",
+        );
+        body.children = [empty.paragraph, ...sectionProperties];
+        this.clearSelection();
+        this.caret = {
+          t: empty.text,
+          run: { type: "run", props: {}, content: [] },
+          offset: 0,
+        };
+        return;
+      }
+    }
+    const segments = this.getSelectionSegments();
+    if (this.suggesting) {
+      const ranges = segments
+        .filter((s) => s.t)
+        .map((s) => ({ t: s.t as XmlElement, start: s.start, end: s.end }));
+      const c = deleteSuggestedRange(this.host.doc, ranges, this.revMeta());
+      this.clearSelection();
+      const run = segments[0]?.run;
+      if (c && run) this.caret = { t: c.t, run, offset: c.offset };
+      return;
+    }
+    // Group ranges per w:t, delete from the end so offsets stay valid.
+    const byT = new Map<XmlElement, { start: number; end: number }[]>();
+    let first: Caret | null = null;
+    for (const seg of segments) {
+      if (!seg.t) continue;
+      const t = seg.t as XmlElement;
+      if (!first) first = { t, run: seg.run, offset: seg.start };
+      const list = byT.get(t) ?? [];
+      list.push({ start: seg.start, end: seg.end });
+      byT.set(t, list);
+    }
+    const fullySelected = new Set<XmlElement>();
+    for (const [t, ranges] of byT) {
+      const ordered = [...ranges].sort((a, b) => a.start - b.start);
+      let end = 0;
+      for (const range of ordered) {
+        if (range.start > end) break;
+        end = Math.max(end, range.end);
+      }
+      if (end >= t.text.length) fullySelected.add(t);
+    }
+    const paragraphs = new Set<XmlElement>();
+    for (const t of fullySelected) {
+      const paragraph = paragraphOf(this.host.doc, t);
+      if (paragraph) paragraphs.add(paragraph);
+    }
+    const fullySelectedParagraphs = [...paragraphs].filter((paragraph) => {
+      const texts = textElements(paragraph).filter((text) => text.text.length > 0);
+      return texts.length > 0 && texts.every((text) => fullySelected.has(text));
+    });
+    const fullySelectedTables = new Set<XmlElement>();
+    for (const paragraph of fullySelectedParagraphs) {
+      const paragraphProperties = paragraph.children.find(
+        (child) => localName(child.name) === "pPr",
+      );
+      const paragraphTexts = textElements(paragraph).filter((text) => text.text.length > 0);
+      const style = paragraphProperties?.children.find((child) => localName(child.name) === "pStyle");
+      const styleNumbering = resolveParagraphStyleChain(
+        this.host.doc.styles,
+        attr(style, "val"),
+        false,
+      ).pPr.numbering;
+      const isList = paragraphTexts.some((text) => listTypeAt(this.host.doc, text)) || !!styleNumbering;
+      if (paragraphProperties && isList) {
+        paragraphProperties.children = paragraphProperties.children.filter(
+          (child) => localName(child.name) !== "numPr" && localName(child.name) !== "pStyle",
+        );
+      }
+      let ancestor = this.host.doc.findParentOf(paragraph);
+      while (ancestor && localName(ancestor.name) !== "tbl") {
+        ancestor = this.host.doc.findParentOf(ancestor);
+      }
+      if (!ancestor) continue;
+      const tableTexts = textElements(ancestor).filter((text) => text.text.length > 0);
+      if (tableTexts.length > 0 && tableTexts.every((text) => fullySelected.has(text))) {
+        fullySelectedTables.add(ancestor);
+      }
+    }
+    for (const [t, ranges] of byT) {
+      ranges.sort((a, b) => b.start - a.start);
+      for (const r of ranges) {
+        t.text = t.text.slice(0, r.start) + t.text.slice(r.end);
+      }
+    }
+    for (const table of fullySelectedTables) {
+      const parent = this.host.doc.findParentOf(table);
+      if (!parent) continue;
+      const empty = emptyParagraphLike(table);
+      parent.children.splice(parent.children.indexOf(table), 1, empty.paragraph);
+      if (first && textElements(table).includes(first.t)) {
+        first = { t: empty.text, run: first.run, offset: 0 };
+      }
+    }
+    this.clearSelection();
+    if (first) this.caret = first;
+  }
+
+  private moveCaret(delta: -1 | 1): void {
+    const caret = this.caret;
+    if (!caret) return;
+    // Step by grapheme cluster so the caret never lands inside a Devanagari
+    // conjunct, an Arabic base+harakāt, a Thai consonant+marks, or a surrogate
+    // pair. Logical (offset-based) movement: in an RTL run ArrowRight advances
+    // the offset, which paints leftward — matching Word's logical caret order.
+    const next = graphemeStep(caret.t.text, caret.offset, delta);
+    if (next !== null) {
+      caret.offset = next;
+      // Arrow affinity: moving RIGHT onto a boundary reads as "after the char
+      // just passed" (upper line at a wrap); moving LEFT reads as "before the
+      // char" (lower line).
+      caret.bias = delta > 0 ? "end" : undefined;
+    } else {
+      this.stepToNeighbor(delta);
+    }
+    this.positionCaret();
+  }
+
+  /** Move the caret to the adjacent text item in paint order. */
+  private stepToNeighbor(delta: -1 | 1): boolean {
+    const caret = this.caret;
+    const handle = this.host.getHandle();
+    if (!caret || !handle) return false;
+    const bindings = handle.bindings.filter((b) => b.item.src?.t);
+    const idx = bindings.findIndex(
+      (b) =>
+        b.item.src!.t === caret.t &&
+        caret.offset >= b.item.src!.offset &&
+        caret.offset <= b.item.src!.offset + b.item.text.length,
+    );
+    if (idx === -1) return false;
+    const neighbor = bindings[idx + delta];
+    if (!neighbor?.item.src?.t) return false;
+    const src = neighbor.item.src;
+    // Paint order interleaves body and header/footer items — don't step
+    // across the region boundary (also guards boundary Backspace/Delete).
+    if (!this.inActiveRegion(src.t as XmlElement)) return false;
+    this.caret = {
+      t: src.t as XmlElement,
+      run: src.run,
+      offset: delta === -1 ? src.offset + neighbor.item.text.length : src.offset,
+    };
+    return true;
+  }
+
+  /** Enter: split the paragraph at the caret into two w:p elements. */
+  private splitParagraph(): void {
+    this.host.history?.checkpoint();
+    this.splitParagraphNoHistory();
+  }
+
+  private splitParagraphNoHistory(): void {
+    if (this.caret) {
+      const paragraph = paragraphOf(this.host.doc, this.caret.t);
+      if (paragraph && textElements(paragraph).every((text) => text.text.length === 0) && clearListParagraphFormatting(this.host.doc, paragraph)) {
+        this.commit();
+        this.focusText();
+        return;
+      }
+    }
+    const split = this.splitParagraphCore();
+    const reparsed = split
+      ? this.host.doc.reparseDirectBodyParagraphSplit(split.before, split.after)
+      : null;
+    if (reparsed && split && this.caret) {
+      for (const child of reparsed.after.children) {
+        const runs = child.type === "run" ? [child] : child.runs;
+        const run = runs.find((candidate) =>
+          candidate.content.some((content) => content.kind === "text" && content.srcT === this.caret!.t),
+        );
+        if (run) {
+          this.caret.run = run;
+          break;
+        }
+      }
+      invalidateParagraphSignature(split.before);
+      invalidateParagraphSignature(split.after);
+    }
+    this.commit(false, "local", !!reparsed);
+    this.focusText();
+  }
+
+  /** Split the paragraph at the caret without history or commit — shared by
+   * Enter and multi-line paste. */
+  private splitParagraphCore(): { before: XmlElement; after: XmlElement } | null {
+    const caret = this.caret;
+    if (!caret) return null;
+    // Resolve containers from the w:t itself — cached run/model objects go
+    // stale after any refresh, but the t element's identity is durable.
+    const rEl = this.host.doc.findParentOf(caret.t);
+    if (!rEl || localName(rEl.name) !== "r") return null;
+    let pEl: XmlElement | undefined = this.host.doc.findParentOf(rEl);
+    while (pEl && localName(pEl.name) !== "p") pEl = this.host.doc.findParentOf(pEl);
+    if (!pEl) return null;
+    const pParent = this.host.doc.findParentOf(pEl);
+    if (!pParent) return null;
+    const runIdx = pEl.children.indexOf(rEl);
+    const tIdx = rEl.children.indexOf(caret.t);
+    if (runIdx === -1 || tIdx === -1) return null;
+
+    const prefix = pEl.name.includes(":") ? pEl.name.slice(0, pEl.name.indexOf(":") + 1) : "";
+    const rPr = rEl.children.find((c) => localName(c.name) === "rPr");
+
+    // Split the caret run: text after the caret moves to a new run.
+    const afterT: XmlElement = {
+      name: caret.t.name,
+      attrs: { ...caret.t.attrs, "xml:space": "preserve" },
+      text: caret.t.text.slice(caret.offset),
+      children: [],
+    };
+    const afterRun: XmlElement = {
+      name: rEl.name,
+      attrs: { ...rEl.attrs },
+      text: "",
+      children: [...(rPr ? [cloneXml(rPr)] : []), afterT, ...rEl.children.slice(tIdx + 1)],
+    };
+    caret.t.text = caret.t.text.slice(0, caret.offset);
+    rEl.children = rEl.children.slice(0, tIdx + 1);
+
+    // New paragraph: cloned pPr (minus any section break!) + moved content.
+    const pPrEl = pEl.children.find((c) => localName(c.name) === "pPr");
+    const newPPr = pPrEl ? cloneXml(pPrEl) : undefined;
+    if (newPPr) {
+      newPPr.children = newPPr.children.filter((c) => localName(c.name) !== "sectPr");
+    }
+    const moved = pEl.children.slice(runIdx + 1);
+    pEl.children = pEl.children.slice(0, runIdx + 1);
+    const newP: XmlElement = {
+      name: prefix + "p",
+      attrs: {},
+      text: "",
+      children: [...(newPPr ? [newPPr] : []), afterRun, ...moved],
+    };
+    const pIdx = pParent.children.indexOf(pEl);
+    pParent.children.splice(pIdx + 1, 0, newP);
+
+    // Suggesting mode: the split introduces a new paragraph mark at the end of
+    // the FIRST paragraph — record it as an inserted glyph (pPr/rPr/w:ins).
+    if (this.suggesting) markParagraphGlyph(pEl, "ins", this.revMeta());
+
+    this.caret = { t: afterT, run: caret.run, offset: 0 };
+    return { before: pEl, after: newP };
+  }
+
+  /** Update the retained parsed run for a simple in-place w:t edit. The XML
+   * element is still the source of truth; this avoids reparsing every block
+   * when typing cannot have changed document structure or formatting. */
+  private syncTextModel(t: XmlElement): boolean {
+    const handle = this.host.getHandle();
+    if (!handle) return false;
+    const runs = new Set<Run>();
+    for (const binding of handle.bindingsByText.get(t) ?? []) {
+      if (binding.item.src) runs.add(binding.item.src.run);
+    }
+    let updated = false;
+    let oldText: string | undefined;
+    for (const run of runs) {
+      for (const content of run.content) {
+        if (content.kind !== "text" || content.srcT !== t) continue;
+        oldText ??= content.text;
+        content.text = t.text;
+        updated = true;
+      }
+      if (updated && this.caret) this.caret.run = run;
+    }
+    if (updated && oldText !== undefined && oldText !== t.text && this.regionOf(t) === "hf") {
+      this.previewRepeatedText(t, oldText, t.text);
+    }
+    return updated;
+  }
+
+  /** Keep a simple header/footer text edit visible while its document-wide
+   * repagination is debounce-queued. The final cooperative layout replaces
+   * this preview and remains the source of truth for wrapping and geometry. */
+  private previewRepeatedText(t: XmlElement, oldText: string, newText: string): void {
+    let start = 0;
+    while (start < oldText.length && start < newText.length && oldText[start] === newText[start]) start++;
+    let oldEnd = oldText.length;
+    let newEnd = newText.length;
+    while (oldEnd > start && newEnd > start && oldText[oldEnd - 1] === newText[newEnd - 1]) {
+      oldEnd--;
+      newEnd--;
+    }
+    const delta = newText.length - oldText.length;
+    const copies = new Map<Element, TextBinding[]>();
+    for (const binding of this.host.getHandle()?.bindingsByText.get(t) ?? []) {
+      const page = binding.el.closest(".dxw-page");
+      if (!page) continue;
+      const list = copies.get(page);
+      if (list) list.push(binding);
+      else copies.set(page, [binding]);
+    }
+    for (const bindings of copies.values()) {
+      bindings.sort((a, b) => a.item.src!.offset - b.item.src!.offset);
+      let target = -1;
+      for (let i = 0; i < bindings.length; i++) {
+        const src = bindings[i].item.src!;
+        if (start >= src.offset && start <= src.offset + bindings[i].item.text.length) target = i;
+      }
+      if (target < 0) continue;
+      const targetBinding = bindings[target];
+      const targetEnd = targetBinding.item.src!.offset + targetBinding.item.text.length;
+      if (oldEnd > targetEnd || targetBinding.item.text.length + delta < 0) continue;
+      let offset = bindings[0].item.src!.offset;
+      for (let i = 0; i < bindings.length; i++) {
+        const binding = bindings[i];
+        const length = binding.item.text.length + (i === target ? delta : 0);
+        binding.item.src!.offset = offset;
+        binding.item.text = newText.slice(offset, offset + length);
+        const textNode = deepTextNode(binding.el);
+        if (textNode) textNode.textContent = binding.item.text;
+        offset += length;
+      }
+    }
+  }
+
+  private commit(
+    textOnly = false,
+    scope: "local" | "global" | "background" = "local",
+    structuralModelSynced = false,
+  ): void {
+    const perf = (globalThis as {
+      __dxwPerf?: {
+        last?: Record<string, number>;
+        samples?: Record<string, number>[];
+        lastReused?: number;
+      };
+    }).__dxwPerf;
+    const t0 = perf ? performance.now() : 0;
+    // An edit whose caret sits in a footnote must mark that part dirty so
+    // save() re-serializes footnotes.xml (no-op for body/header/footer).
+    if (this.caret) this.host.doc.markDirtyIfFootnote(this.caret.t);
+    // Hint the incremental layout at the block the caret sits in: for a single
+    // in-place character edit it is the only changed block, letting the engine
+    // skip re-hashing every block. Structural edits (split/merge/multi-block
+    // delete) change the block count, so the engine's guards reject the hint
+    // and fall back to the full scan — the hint is only ever an optimisation.
+    const dirtyParagraph = this.caret ? paragraphOf(this.host.doc, this.caret.t) ?? undefined : undefined;
+    const dirtyBlock = this.caret ? topLevelBlockOf(this.host.doc, this.caret.t) ?? undefined : undefined;
+    const syncedText = textOnly && this.caret ? this.syncTextModel(this.caret.t) : false;
+    if (syncedText && dirtyParagraph) invalidateParagraphSignature(dirtyParagraph);
+    else if (!structuralModelSynced) this.host.doc.refresh();
+    const t1 = perf ? performance.now() : 0;
+    const repeated = !!this.caret && this.regionOf(this.caret.t) === "hf";
+    this.host.rerender(repeated ? undefined : dirtyBlock, repeated ? "global" : scope, repeated ? undefined : this.caret?.t);
+    const t2 = perf ? performance.now() : 0;
+    this.applyHfChrome();
+    this.positionCaret();
+    const t3 = perf ? performance.now() : 0;
+    if (perf) {
+      const r = perf.last ?? {};
+      perf.samples = perf.samples ?? [];
+      perf.samples.push({
+        refresh: t1 - t0,
+        rerenderCall: t2 - t1,
+        layout: r.layout ?? 0,
+        destroy: r.destroy ?? 0,
+        render: r.render ?? 0,
+        chromeCaret: t3 - t2,
+        total: t3 - t0,
+        totalPages: r.totalPages ?? 0,
+        pagesReused: perf.lastReused ?? 0,
+      });
+    }
+  }
+
+  // ---------- caret rendering ----------
+
+  private revealCaret(block: ScrollLogicalPosition = "nearest"): void {
+    this.positionCaret();
+    if (this.caretEl.isConnected) {
+      this.caretEl.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
+    }
+  }
+
+  private hideCaret(): void {
+    this.caret = null;
+    this.caretEl.style.display = "none";
+    if (this.blinkTimer) {
+      clearInterval(this.blinkTimer);
+      this.blinkTimer = null;
+    }
+  }
+
+  positionCaret(): void {
+    const caret = this.caret;
+    const handle = this.host.getHandle();
+    if (!caret || !handle) return;
+    // Prefer the binding containing the offset; at boundaries prefer the one
+    // whose range ends exactly at the caret (keeps the caret after the char).
+    const pick = (list: TextBinding[]): TextBinding | undefined => {
+      let found: TextBinding | undefined;
+      for (const b of list) {
+        const src = b.item.src!;
+        const start = src.offset;
+        const end = src.offset + b.item.text.length;
+        if (caret.offset >= start && caret.offset <= end) {
+          found = b;
+          if (caret.offset < end) break; // fully inside — done
+          // "end" affinity: a caret set by typing stays with the span that
+          // ends exactly here (the end of the upper line at a wrap boundary),
+          // instead of jumping to the next span's start on the line below.
+          if (caret.bias === "end" && end > start) break;
+        }
+      }
+      return found;
+    };
+    const candidates = handle.bindingsByText.get(caret.t) ?? [];
+    // Headers/footers render the same XML on every page — pin the caret to
+    // the page copy the user is actually editing.
+    const wantPage = this.textboxStory ? this.textboxStoryPage : this.inHeaderFooter ? this.hfPage : null;
+    let best = wantPage
+      ? pick(candidates.filter((b) => (b.el.closest(".dxw-page") as HTMLElement | null)?.dataset.page === wantPage))
+      : undefined;
+    if (!best) best = pick(candidates);
+    if (!best) {
+      // Don't hide: the t may momentarily lack a binding (mid-edit). Keep the
+      // caret where it was; if it was never placed, there is nothing to show.
+      return;
+    }
+    const src = best.item.src!;
+    caret.run = src.run;
+    const local = caret.offset - src.offset;
+    const textNode = best.el.firstChild;
+    let xPx = best.item.x;
+    let rotatedCaret: { top: number; width: number } | undefined;
+    if (textNode && textNode.nodeType === Node.TEXT_NODE) {
+      const range = document.createRange();
+      range.setStart(textNode, Math.min(local, textNode.textContent?.length ?? 0));
+      range.collapse(true);
+      const rect = range.getBoundingClientRect();
+      const surface = best.el.parentElement!;
+      const surfaceRect = surface.getBoundingClientRect();
+      const zoom = this.host.zoom ?? 1;
+      if (best.item.rotate && Math.abs(best.item.rotate.deg) === 90 && rect.width > 0) {
+        xPx = (rect.left - surfaceRect.left) / zoom;
+        rotatedCaret = {
+          top: (rect.top - surfaceRect.top) / zoom,
+          width: rect.width / zoom,
+        };
+      } else if (rect.height > 0 && best.item.text.trim().length > 0) {
+        xPx = (rect.left - surfaceRect.left) / zoom;
+      } else {
+        // Degenerate rect or whitespace-only span: space spans paint
+        // zero-width in the DOM (their advance lives in layout geometry, and
+        // trailing spaces collapse entirely), so a collapsed Range inside one
+        // measures 0x0 / at the span's left edge and the caret flew to the
+        // page's left edge (typing space after a period) or lagged one space
+        // behind. Use the layout item's own geometry instead.
+        const len = best.item.text.length || 1;
+        xPx = best.item.x + (local >= len ? best.item.width : (best.item.width * local) / len);
+      }
+    }
+    // Cell/margin-confined hanging spaces: Word pins the caret at the
+    // line's content edge no matter how many trailing spaces are typed.
+    if (best.item.caretClampX !== undefined) xPx = Math.min(xPx, best.item.caretClampX);
+    const surface = best.el.parentElement!;
+    if (this.caretEl.parentElement !== surface) surface.appendChild(this.caretEl);
+    const fs = best.item.font.size;
+    const s = this.caretEl.style;
+    s.left = `${xPx}px`;
+    let top: number;
+    if (rotatedCaret) {
+      top = rotatedCaret.top;
+      s.width = `${rotatedCaret.width}px`;
+      s.height = "1.5px";
+    } else {
+      // Word's insertion bar hugs the font box (ascent..descent), clamped to
+      // the line so it never pokes into neighbors on tight/exact spacing.
+      top = Math.max(best.item.lineTop, best.item.baseline - fs * 0.95);
+      const bottom = Math.min(best.item.lineTop + best.item.lineHeight, best.item.baseline + fs * 0.22);
+      s.width = "1.5px";
+      s.height = `${Math.max(8, bottom - top)}px`;
+    }
+    s.top = `${top}px`;
+    s.display = "block";
+    // Park the hidden input at the caret so the IME candidate window opens
+    // beside the text being composed (offset computed in container space -
+    // reparenting the focused textarea would blur it).
+    if (this.imeEl.isConnected) {
+      const cRect = this.host.container.getBoundingClientRect();
+      const surfRect = surface.getBoundingClientRect();
+      const zoom = this.host.zoom ?? 1;
+      this.imeEl.style.left = `${surfRect.left - cRect.left + xPx * zoom}px`;
+      this.imeEl.style.top = `${surfRect.top - cRect.top + top * zoom}px`;
+    }
+    if (this.blinkTimer) clearInterval(this.blinkTimer);
+    this.caretEl.style.opacity = "1";
+    this.blinkTimer = setInterval(() => {
+      this.caretEl.style.opacity = this.caretEl.style.opacity === "1" ? "0" : "1";
+    }, 530);
+  }
+}
+
+/** Of several rendered instances of the same drawing (a header/footer image
+ * paints once per page), the one nearest a client-space point — the instance
+ * the user dragged or dropped on. Without `near`, the first (document-order)
+ * instance. */
+function nearestInstance<T extends { el: HTMLElement }>(list: T[], near?: { x: number; y: number }): T | undefined {
+  if (!near || list.length <= 1) return list[0];
+  let best: T | undefined;
+  let bestD = Infinity;
+  for (const c of list) {
+    const r = c.el.getBoundingClientRect();
+    const d = Math.hypot(r.left - near.x, r.top - near.y);
+    if (d < bestD) {
+      bestD = d;
+      best = c;
+    }
+  }
+  return best;
+}

@@ -1,7 +1,7 @@
-<Project Sdk="h5.target/26.3.64912">
+<Project Sdk="Transpose.Build.Target/26.7.3049">
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
-    <DefineConstants>H5</DefineConstants>
+    <DefineConstants>TRANSPOSE</DefineConstants>
     <AssemblyName>app</AssemblyName>
     <RootNamespace>Tesserae.DocxEditor.Sample</RootNamespace>
     <LangVersion>7.2</LangVersion>
@@ -9,9 +9,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="h5" Version="26.2.64514" />
-    <PackageReference Include="h5.core" Version="26.4.580" />
-    <PackageReference Include="Tesserae" Version="2026.6.67480" />
+    <PackageReference Include="Transpose.BCL" Version="26.7.3064" />
+    <PackageReference Include="Transpose.Core" Version="26.7.3065" />
+    <PackageReference Include="Tesserae" Version="2026.7.68607" />
   </ItemGroup>
 
   <ItemGroup>
