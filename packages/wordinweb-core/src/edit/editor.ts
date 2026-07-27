@@ -40,6 +40,13 @@ import {
 } from "./images.js";
 import { deleteWatermark, setWordArtOpacity, setWordArtRotation, setWordArtText, wordArtOpacity, wordArtRotation, wordArtText } from "./watermark.js";
 import { requestColorDialog, requestLineStyleDialog, requestNumberPairDialog, requestTextInputDialog } from "./dialog.js";
+import type {
+  ColorDialogOptions,
+  LineStyleDialogValue,
+  NumberPairDialogOptions,
+  NumberPairDialogValue,
+  TextInputDialogOptions,
+} from "./dialog.js";
 import { setModel3DRotation, type Model3DRotation } from "./objects.js";
 import {
   setSmartArtFill,
@@ -151,6 +158,51 @@ export interface EditorHost {
   onTextCommand?: (
     command: "link" | "comment" | "alignLeft" | "alignCenter" | "alignRight" | "justify" | "bullet" | "number",
   ) => void;
+  /**
+   * Suppresses the built-in right-click text menu. The editor still normalizes
+   * the selection (selecting the word under the pointer when nothing is
+   * selected) and still calls `preventDefault`, then hands off to
+   * `onContextMenuRequest` instead of building its own DOM menu — so a host
+   * that renders menus with its own UI toolkit owns that chrome entirely.
+   */
+  suppressContextMenu?: boolean;
+  /** Called in place of the built-in text menu when `suppressContextMenu` is set. */
+  onContextMenuRequest?: (info: EditorContextMenuRequest) => void;
+  /**
+   * Suppresses the built-in floating wrap/size mini toolbar shown next to a
+   * selected drawing. The selection border, resize handles and move grip are
+   * still drawn (they are direct-manipulation affordances, not chrome), so the
+   * host can supply its own toolbar driven by `getSelectedObjectContext()` and
+   * `runSelectedObjectCommand()`, and observe selection via the
+   * `dxw-object-selection` document event.
+   */
+  suppressObjectToolbar?: boolean;
+  /**
+   * Host-supplied prompts used by the selected-object and watermark commands in
+   * place of the built-in dialogs. Any provider left undefined falls back to the
+   * built-in dialog for that prompt.
+   */
+  dialogs?: EditorDialogs;
+}
+
+/** Where the host should show its menu, and what the selection supports. */
+export interface EditorContextMenuRequest {
+  /** Viewport coordinates of the right-click. */
+  x: number;
+  y: number;
+  /** Whether a non-empty text selection exists (Copy/Cut/Bold/… are meaningful). */
+  hasSelection: boolean;
+  /** True when the click landed inside a header/footer region. */
+  inHeaderFooter: boolean;
+}
+
+/** Prompt providers a host can substitute for the built-in dialogs. */
+export interface EditorDialogs {
+  text?: (options: TextInputDialogOptions) => Promise<string | null>;
+  numberPair?: (options: NumberPairDialogOptions) => Promise<NumberPairDialogValue | null>;
+  /** Resolves to a color, `null` to clear it, or `undefined` when cancelled. */
+  color?: (options: ColorDialogOptions) => Promise<string | null | undefined>;
+  lineStyle?: (options: LineStyleDialogValue & { title: string }) => Promise<LineStyleDialogValue | null>;
 }
 
 interface Caret {
@@ -1188,7 +1240,7 @@ export class DocxEditor {
       return true;
     }
     if (command === "size") {
-      void requestNumberPairDialog(this.host.container, {
+      void this.askNumberPair({
         title: "Exact size",
         firstLabel: "Width (pixels)",
         secondLabel: "Height (pixels)",
@@ -1209,7 +1261,7 @@ export class DocxEditor {
       return true;
     }
     if (command === "position") {
-      void requestNumberPairDialog(this.host.container, {
+      void this.askNumberPair({
         title: "Page position",
         firstLabel: "X (pixels)",
         secondLabel: "Y (pixels)",
@@ -1231,7 +1283,7 @@ export class DocxEditor {
     }
     if (command === "rotate") {
       if (!["shape", "line", "image", "model3d"].includes(context.kind)) return false;
-      void requestTextInputDialog(this.host.container, {
+      void this.askText({
         title: "Rotation",
         label: "Degrees clockwise",
         value: String(drawingRotation(src)),
@@ -1251,7 +1303,7 @@ export class DocxEditor {
     }
     if (command === "altText") {
       if (context.kind !== "image" && context.kind !== "model3d") return false;
-      void requestTextInputDialog(this.host.container, {
+      void this.askText({
         title: "Alternative text",
         label: "Describe this object for screen readers",
         value: imageAltText(src),
@@ -1279,7 +1331,7 @@ export class DocxEditor {
     }
     if (command === "fill") {
       if (context.kind !== "shape" && context.kind !== "smartArt") return false;
-      void requestColorDialog(this.host.container, {
+      void this.askColor({
         title: "Fill",
         value: context.kind === "smartArt"
           ? smartArtFillColor(this.host.doc, src, selectedSmartArtNodeIndex ?? 0)
@@ -1303,7 +1355,7 @@ export class DocxEditor {
       const style = drawingLineStyle(src);
       if (!style) return false;
       const title = command === "lineStyle" ? "Line style" : "Outline";
-      void requestLineStyleDialog(this.host.container, {
+      void this.askLineStyle({
         color: style.color,
         width: style.width,
         style: style.dash,
@@ -1335,6 +1387,30 @@ export class DocxEditor {
 
   private notifyObjectSelection(): void {
     document.dispatchEvent(new CustomEvent("dxw-object-selection", { detail: this.hasSelectedObject() }));
+  }
+
+  // ── Prompts ─────────────────────────────────────────────────────────────────
+  // Each defers to the host's provider when one is supplied (so a host can render
+  // these with its own UI toolkit) and otherwise uses the built-in dialog.
+
+  private askText(options: TextInputDialogOptions): Promise<string | null> {
+    const provider = this.host.dialogs?.text;
+    return provider ? provider(options) : requestTextInputDialog(this.host.container, options);
+  }
+
+  private askNumberPair(options: NumberPairDialogOptions): Promise<NumberPairDialogValue | null> {
+    const provider = this.host.dialogs?.numberPair;
+    return provider ? provider(options) : requestNumberPairDialog(this.host.container, options);
+  }
+
+  private askColor(options: ColorDialogOptions): Promise<string | null | undefined> {
+    const provider = this.host.dialogs?.color;
+    return provider ? provider(options) : requestColorDialog(this.host.container, options);
+  }
+
+  private askLineStyle(value: LineStyleDialogValue, title: string): Promise<LineStyleDialogValue | null> {
+    const provider = this.host.dialogs?.lineStyle;
+    return provider ? provider({ ...value, title }) : requestLineStyleDialog(this.host.container, value, title);
   }
 
   /** Restore an object selection after a render replaced its DOM element. */
@@ -1404,9 +1480,23 @@ export class DocxEditor {
   // ---------- clipboard ----------
 
   /** Selection text in LOGICAL (source) order, newlines at paragraph
-   * boundaries — so copied bidi/RTL text isn't mirror-reversed. */
-  private selectionText(): string {
+   * boundaries — so copied bidi/RTL text isn't mirror-reversed. Public so a
+   * host that owns the context menu can implement Copy/Cut against it. */
+  selectionText(): string {
     return selectionTextLogical(this.host.doc, this.getSelectionSegments());
+  }
+
+  /**
+   * Deletes the current selection as one undoable edit. The counterpart to
+   * `selectionText()` for a host-implemented Cut: read the text, write it to
+   * the clipboard, then call this. Returns false when nothing was selected.
+   */
+  deleteSelection(): boolean {
+    if (!this.hasSelection()) return false;
+    this.host.history?.checkpoint();
+    this.removeSelectedText();
+    this.commit();
+    return true;
   }
 
   private onCopy = (e: ClipboardEvent): void => {
@@ -2726,17 +2816,23 @@ export class DocxEditor {
     }
     const surface = el.parentElement!;
     surface.appendChild(overlay);
-    const zoom = this.host.zoom ?? 1;
-    const surfaceRect = surface.getBoundingClientRect();
-    const objectRect = el.getBoundingClientRect();
-    bar.style.left = `${(objectRect.left - surfaceRect.left) / zoom}px`;
-    bar.style.top = `${(objectRect.top - surfaceRect.top) / zoom - 30}px`;
-    surface.appendChild(bar);
-    const pageWidth = parseFloat(surface.style.width) || surfaceRect.width / zoom;
-    const left = Math.max(0, Math.min(parseFloat(bar.style.left), pageWidth - bar.offsetWidth));
-    bar.style.left = `${left}px`;
     this.imageOverlay = overlay;
-    this.imageToolbar = bar;
+    // The border, handles and move grip above are direct-manipulation affordances
+    // and always shown; the mini toolbar is chrome a host may want to own itself.
+    if (this.host.suppressObjectToolbar) {
+      this.imageToolbar = null;
+    } else {
+      const zoom = this.host.zoom ?? 1;
+      const surfaceRect = surface.getBoundingClientRect();
+      const objectRect = el.getBoundingClientRect();
+      bar.style.left = `${(objectRect.left - surfaceRect.left) / zoom}px`;
+      bar.style.top = `${(objectRect.top - surfaceRect.top) / zoom - 30}px`;
+      surface.appendChild(bar);
+      const pageWidth = parseFloat(surface.style.width) || surfaceRect.width / zoom;
+      const left = Math.max(0, Math.min(parseFloat(bar.style.left), pageWidth - bar.offsetWidth));
+      bar.style.left = `${left}px`;
+      this.imageToolbar = bar;
+    }
     this.notifyObjectSelection();
     this.focusText();
   }
@@ -2883,7 +2979,7 @@ export class DocxEditor {
 
     button("Edit text", "Edit watermark text", () => {
       const cur = wordArtText(src);
-      void requestTextInputDialog(this.host.container, {
+      void this.askText({
         title: "Watermark text",
         value: cur,
       }).then((next) => {
@@ -2905,7 +3001,7 @@ export class DocxEditor {
     bar.appendChild(sep2);
     button("Rotate", "Set rotation (degrees)", () => {
       const cur = wordArtRotation(src);
-      void requestTextInputDialog(this.host.container, {
+      void this.askText({
         title: "Watermark rotation",
         label: "Degrees clockwise",
         value: String(cur),
@@ -4623,6 +4719,18 @@ export class DocxEditor {
     if (!this.hasSelection()) {
       this.caret = caret;
       this.selectWordAt(caret);
+    }
+
+    // A host that renders its own menus takes over here: the selection has been
+    // normalized and the native menu suppressed, so it only has to show its menu.
+    if (this.host.suppressContextMenu) {
+      this.host.onContextMenuRequest?.({
+        x: event.clientX,
+        y: event.clientY,
+        hasSelection: this.hasSelection(),
+        inHeaderFooter: this.inHeaderFooter,
+      });
+      return;
     }
 
     const menu = document.createElement("div");

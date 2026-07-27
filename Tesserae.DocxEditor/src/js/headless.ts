@@ -19,6 +19,11 @@ function xmlEscape(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/** A minimal, valid blank .docx (one empty paragraph, Letter page). */
+export function blankDocxBytes(): Uint8Array {
+  return docxBytes("");
+}
+
 /** Build a minimal, valid .docx whose single paragraph holds `text` (may be empty). */
 export function docxBytes(text: string): Uint8Array {
   const body = text && text.length

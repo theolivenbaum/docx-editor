@@ -2472,6 +2472,242 @@
     }
   });
 
+  // ../packages/wordinweb-core/src/units.ts
+  var PX_PER_PT = 96 / 72;
+  var TWIPS_PER_PT = 20;
+  var EMU_PER_PX = 914400 / 96;
+  function twipsToPx(twips) {
+    return twips / TWIPS_PER_PT * PX_PER_PT;
+  }
+  function ptToPx(pt) {
+    return pt * PX_PER_PT;
+  }
+  function halfPtToPx(halfPt) {
+    return halfPt / 2 * PX_PER_PT;
+  }
+  function eighthPtToPx(eighthPt) {
+    return eighthPt / 8 * PX_PER_PT;
+  }
+  function emuToPx(emu) {
+    return emu / EMU_PER_PX;
+  }
+  function pxToTwips(px) {
+    return px / PX_PER_PT * TWIPS_PER_PT;
+  }
+
+  // ../packages/wordinweb-core/src/xml.ts
+  function cyrb53(str, seed = 0) {
+    let h1 = 3735928559 ^ seed;
+    let h2 = 1103547991 ^ seed;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ h1 >>> 16, 2246822507) ^ Math.imul(h2 ^ h2 >>> 13, 3266489909);
+    h2 = Math.imul(h2 ^ h2 >>> 16, 2246822507) ^ Math.imul(h1 ^ h1 >>> 13, 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+  }
+  var ENTITIES = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'"
+  };
+  function decodeEntities(s) {
+    if (s.indexOf("&") === -1) return s;
+    return s.replace(/&(#x?[0-9a-fA-F]+|\w+);/g, (m, body) => {
+      if (body[0] === "#") {
+        const code = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+        return Number.isFinite(code) ? String.fromCodePoint(code) : m;
+      }
+      return ENTITIES[body] ?? m;
+    });
+  }
+  function parseXml(input) {
+    let i = 0;
+    const n = input.length;
+    if (input.charCodeAt(0) === 65279) i = 1;
+    const root = { name: "#root", attrs: {}, children: [], text: "" };
+    const stack = [root];
+    const fail = (msg) => {
+      throw new Error(`XML parse error at offset ${i}: ${msg}`);
+    };
+    while (i < n) {
+      const lt = input.indexOf("<", i);
+      if (lt === -1) break;
+      if (lt > i) {
+        const text = input.slice(i, lt);
+        if (text.trim().length > 0 || stack.length > 1) {
+          const top = stack[stack.length - 1];
+          if (top !== root) top.text += decodeEntities(text);
+        }
+      }
+      i = lt;
+      const c1 = input[i + 1];
+      if (c1 === "?") {
+        const end = input.indexOf("?>", i + 2);
+        if (end === -1) fail("unterminated processing instruction");
+        i = end + 2;
+      } else if (c1 === "!") {
+        if (input.startsWith("<!--", i)) {
+          const end = input.indexOf("-->", i + 4);
+          if (end === -1) fail("unterminated comment");
+          i = end + 3;
+        } else if (input.startsWith("<![CDATA[", i)) {
+          const end = input.indexOf("]]>", i + 9);
+          if (end === -1) fail("unterminated CDATA");
+          const top = stack[stack.length - 1];
+          if (top !== root) top.text += input.slice(i + 9, end);
+          i = end + 3;
+        } else {
+          const end = input.indexOf(">", i);
+          if (end === -1) fail("unterminated declaration");
+          i = end + 1;
+        }
+      } else if (c1 === "/") {
+        const end = input.indexOf(">", i + 2);
+        if (end === -1) fail("unterminated close tag");
+        if (stack.length <= 1) fail("unbalanced close tag");
+        stack.pop();
+        i = end + 1;
+      } else {
+        let j = i + 1;
+        while (j < n && !isNameEnd(input.charCodeAt(j))) j++;
+        const name = input.slice(i + 1, j);
+        if (!name) fail("empty tag name");
+        const el11 = { name, attrs: {}, children: [], text: "" };
+        while (j < n) {
+          while (j < n && isWhitespace(input.charCodeAt(j))) j++;
+          const ch = input[j];
+          if (ch === ">" || ch === "/" || ch === void 0) break;
+          let k = j;
+          while (k < n && input[k] !== "=" && !isWhitespace(input.charCodeAt(k)) && input[k] !== ">" && input[k] !== "/") k++;
+          const attrName = input.slice(j, k);
+          while (k < n && isWhitespace(input.charCodeAt(k))) k++;
+          if (input[k] === "=") {
+            k++;
+            while (k < n && isWhitespace(input.charCodeAt(k))) k++;
+            const quote = input[k];
+            if (quote === '"' || quote === "'") {
+              const close = input.indexOf(quote, k + 1);
+              if (close === -1) fail("unterminated attribute value");
+              el11.attrs[attrName] = decodeEntities(input.slice(k + 1, close));
+              j = close + 1;
+            } else {
+              let m = k;
+              while (m < n && !isWhitespace(input.charCodeAt(m)) && input[m] !== ">") m++;
+              el11.attrs[attrName] = decodeEntities(input.slice(k, m));
+              j = m;
+            }
+          } else {
+            if (attrName) el11.attrs[attrName] = "";
+            j = k;
+          }
+        }
+        const selfClose = input[j] === "/";
+        if (selfClose) j++;
+        if (input[j] !== ">") fail(`malformed tag <${name}`);
+        const top = stack[stack.length - 1];
+        top.children.push(el11);
+        if (!selfClose) stack.push(el11);
+        i = j + 1;
+      }
+    }
+    if (root.children.length === 0) throw new Error("XML parse error: no root element");
+    return root.children[0];
+  }
+  function isWhitespace(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13;
+  }
+  function isNameEnd(c) {
+    return isWhitespace(c) || c === 62 || c === 47;
+  }
+  function localName(name) {
+    const idx = name.indexOf(":");
+    return idx === -1 ? name : name.slice(idx + 1);
+  }
+  function child(el11, local) {
+    if (!el11) return void 0;
+    for (const c of el11.children) if (localName(c.name) === local) return c;
+    return void 0;
+  }
+  function children(el11, local) {
+    if (!el11) return [];
+    return el11.children.filter((c) => localName(c.name) === local);
+  }
+  function attr(el11, local) {
+    if (!el11) return void 0;
+    if (el11.attrs[local] !== void 0) return el11.attrs[local];
+    for (const key of Object.keys(el11.attrs)) {
+      if (localName(key) === local) return el11.attrs[key];
+    }
+    return void 0;
+  }
+  function childVal(el11, local) {
+    return attr(child(el11, local), "val");
+  }
+  function intAttr(el11, local) {
+    const v = attr(el11, local);
+    if (v === void 0) return void 0;
+    const num = parseInt(v, 10);
+    return Number.isFinite(num) ? num : void 0;
+  }
+  function onOff(el11) {
+    if (!el11) return void 0;
+    const v = attr(el11, "val");
+    if (v === void 0) return true;
+    return !(v === "0" || v === "false" || v === "off" || v === "none");
+  }
+  function escapeText(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function escapeAttr(s) {
+    return escapeText(s).replace(/"/g, "&quot;").replace(/\r?\n/g, "&#10;");
+  }
+  function serializeXml(el11, declaration = false) {
+    const out = [];
+    if (declaration) out.push('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>');
+    const write2 = (e) => {
+      if (e.omitWhenEmpty && Object.keys(e.attrs).length === 0 && e.text.length === 0 && e.children.length === 1 && localName(e.children[0].name) === "t" && e.children[0].children.length === 0 && e.children[0].text.length === 0 && Object.keys(e.children[0].attrs).every((key) => key === "xml:space" && e.children[0].attrs[key] === "preserve")) return;
+      out.push("<", e.name);
+      for (const [k, v] of Object.entries(e.attrs)) {
+        out.push(" ", k, '="', escapeAttr(v), '"');
+      }
+      if (e.children.length === 0 && e.text.length === 0) {
+        out.push("/>");
+        return;
+      }
+      out.push(">");
+      if (e.children.length > 0) {
+        for (const c of e.children) write2(c);
+      } else {
+        out.push(escapeText(e.text));
+      }
+      out.push("</", e.name, ">");
+    };
+    write2(el11);
+    return out.join("");
+  }
+  function cloneXml(el11) {
+    return {
+      name: el11.name,
+      attrs: { ...el11.attrs },
+      text: el11.text,
+      children: el11.children.map(cloneXml),
+      ...el11.omitWhenEmpty ? { omitWhenEmpty: true } : {}
+    };
+  }
+  function path(el11, ...locals) {
+    let cur = el11;
+    for (const l of locals) {
+      cur = child(cur, l);
+      if (!cur) return void 0;
+    }
+    return cur;
+  }
+
   // ../packages/wordinweb-core/node_modules/fflate/esm/browser.js
   var u8 = Uint8Array;
   var u16 = Uint16Array;
@@ -3447,242 +3683,6 @@
       }
     }
     return files;
-  }
-
-  // ../packages/wordinweb-core/src/units.ts
-  var PX_PER_PT = 96 / 72;
-  var TWIPS_PER_PT = 20;
-  var EMU_PER_PX = 914400 / 96;
-  function twipsToPx(twips) {
-    return twips / TWIPS_PER_PT * PX_PER_PT;
-  }
-  function ptToPx(pt) {
-    return pt * PX_PER_PT;
-  }
-  function halfPtToPx(halfPt) {
-    return halfPt / 2 * PX_PER_PT;
-  }
-  function eighthPtToPx(eighthPt) {
-    return eighthPt / 8 * PX_PER_PT;
-  }
-  function emuToPx(emu) {
-    return emu / EMU_PER_PX;
-  }
-  function pxToTwips(px) {
-    return px / PX_PER_PT * TWIPS_PER_PT;
-  }
-
-  // ../packages/wordinweb-core/src/xml.ts
-  function cyrb53(str, seed = 0) {
-    let h1 = 3735928559 ^ seed;
-    let h2 = 1103547991 ^ seed;
-    for (let i = 0; i < str.length; i++) {
-      const ch = str.charCodeAt(i);
-      h1 = Math.imul(h1 ^ ch, 2654435761);
-      h2 = Math.imul(h2 ^ ch, 1597334677);
-    }
-    h1 = Math.imul(h1 ^ h1 >>> 16, 2246822507) ^ Math.imul(h2 ^ h2 >>> 13, 3266489909);
-    h2 = Math.imul(h2 ^ h2 >>> 16, 2246822507) ^ Math.imul(h1 ^ h1 >>> 13, 3266489909);
-    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
-  }
-  var ENTITIES = {
-    amp: "&",
-    lt: "<",
-    gt: ">",
-    quot: '"',
-    apos: "'"
-  };
-  function decodeEntities(s) {
-    if (s.indexOf("&") === -1) return s;
-    return s.replace(/&(#x?[0-9a-fA-F]+|\w+);/g, (m, body) => {
-      if (body[0] === "#") {
-        const code = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-        return Number.isFinite(code) ? String.fromCodePoint(code) : m;
-      }
-      return ENTITIES[body] ?? m;
-    });
-  }
-  function parseXml(input) {
-    let i = 0;
-    const n = input.length;
-    if (input.charCodeAt(0) === 65279) i = 1;
-    const root = { name: "#root", attrs: {}, children: [], text: "" };
-    const stack = [root];
-    const fail = (msg) => {
-      throw new Error(`XML parse error at offset ${i}: ${msg}`);
-    };
-    while (i < n) {
-      const lt = input.indexOf("<", i);
-      if (lt === -1) break;
-      if (lt > i) {
-        const text = input.slice(i, lt);
-        if (text.trim().length > 0 || stack.length > 1) {
-          const top = stack[stack.length - 1];
-          if (top !== root) top.text += decodeEntities(text);
-        }
-      }
-      i = lt;
-      const c1 = input[i + 1];
-      if (c1 === "?") {
-        const end = input.indexOf("?>", i + 2);
-        if (end === -1) fail("unterminated processing instruction");
-        i = end + 2;
-      } else if (c1 === "!") {
-        if (input.startsWith("<!--", i)) {
-          const end = input.indexOf("-->", i + 4);
-          if (end === -1) fail("unterminated comment");
-          i = end + 3;
-        } else if (input.startsWith("<![CDATA[", i)) {
-          const end = input.indexOf("]]>", i + 9);
-          if (end === -1) fail("unterminated CDATA");
-          const top = stack[stack.length - 1];
-          if (top !== root) top.text += input.slice(i + 9, end);
-          i = end + 3;
-        } else {
-          const end = input.indexOf(">", i);
-          if (end === -1) fail("unterminated declaration");
-          i = end + 1;
-        }
-      } else if (c1 === "/") {
-        const end = input.indexOf(">", i + 2);
-        if (end === -1) fail("unterminated close tag");
-        if (stack.length <= 1) fail("unbalanced close tag");
-        stack.pop();
-        i = end + 1;
-      } else {
-        let j = i + 1;
-        while (j < n && !isNameEnd(input.charCodeAt(j))) j++;
-        const name = input.slice(i + 1, j);
-        if (!name) fail("empty tag name");
-        const el11 = { name, attrs: {}, children: [], text: "" };
-        while (j < n) {
-          while (j < n && isWhitespace(input.charCodeAt(j))) j++;
-          const ch = input[j];
-          if (ch === ">" || ch === "/" || ch === void 0) break;
-          let k = j;
-          while (k < n && input[k] !== "=" && !isWhitespace(input.charCodeAt(k)) && input[k] !== ">" && input[k] !== "/") k++;
-          const attrName = input.slice(j, k);
-          while (k < n && isWhitespace(input.charCodeAt(k))) k++;
-          if (input[k] === "=") {
-            k++;
-            while (k < n && isWhitespace(input.charCodeAt(k))) k++;
-            const quote = input[k];
-            if (quote === '"' || quote === "'") {
-              const close = input.indexOf(quote, k + 1);
-              if (close === -1) fail("unterminated attribute value");
-              el11.attrs[attrName] = decodeEntities(input.slice(k + 1, close));
-              j = close + 1;
-            } else {
-              let m = k;
-              while (m < n && !isWhitespace(input.charCodeAt(m)) && input[m] !== ">") m++;
-              el11.attrs[attrName] = decodeEntities(input.slice(k, m));
-              j = m;
-            }
-          } else {
-            if (attrName) el11.attrs[attrName] = "";
-            j = k;
-          }
-        }
-        const selfClose = input[j] === "/";
-        if (selfClose) j++;
-        if (input[j] !== ">") fail(`malformed tag <${name}`);
-        const top = stack[stack.length - 1];
-        top.children.push(el11);
-        if (!selfClose) stack.push(el11);
-        i = j + 1;
-      }
-    }
-    if (root.children.length === 0) throw new Error("XML parse error: no root element");
-    return root.children[0];
-  }
-  function isWhitespace(c) {
-    return c === 32 || c === 9 || c === 10 || c === 13;
-  }
-  function isNameEnd(c) {
-    return isWhitespace(c) || c === 62 || c === 47;
-  }
-  function localName(name) {
-    const idx = name.indexOf(":");
-    return idx === -1 ? name : name.slice(idx + 1);
-  }
-  function child(el11, local) {
-    if (!el11) return void 0;
-    for (const c of el11.children) if (localName(c.name) === local) return c;
-    return void 0;
-  }
-  function children(el11, local) {
-    if (!el11) return [];
-    return el11.children.filter((c) => localName(c.name) === local);
-  }
-  function attr(el11, local) {
-    if (!el11) return void 0;
-    if (el11.attrs[local] !== void 0) return el11.attrs[local];
-    for (const key of Object.keys(el11.attrs)) {
-      if (localName(key) === local) return el11.attrs[key];
-    }
-    return void 0;
-  }
-  function childVal(el11, local) {
-    return attr(child(el11, local), "val");
-  }
-  function intAttr(el11, local) {
-    const v = attr(el11, local);
-    if (v === void 0) return void 0;
-    const num = parseInt(v, 10);
-    return Number.isFinite(num) ? num : void 0;
-  }
-  function onOff(el11) {
-    if (!el11) return void 0;
-    const v = attr(el11, "val");
-    if (v === void 0) return true;
-    return !(v === "0" || v === "false" || v === "off" || v === "none");
-  }
-  function escapeText(s) {
-    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  }
-  function escapeAttr(s) {
-    return escapeText(s).replace(/"/g, "&quot;").replace(/\r?\n/g, "&#10;");
-  }
-  function serializeXml(el11, declaration = false) {
-    const out = [];
-    if (declaration) out.push('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>');
-    const write2 = (e) => {
-      if (e.omitWhenEmpty && Object.keys(e.attrs).length === 0 && e.text.length === 0 && e.children.length === 1 && localName(e.children[0].name) === "t" && e.children[0].children.length === 0 && e.children[0].text.length === 0 && Object.keys(e.children[0].attrs).every((key) => key === "xml:space" && e.children[0].attrs[key] === "preserve")) return;
-      out.push("<", e.name);
-      for (const [k, v] of Object.entries(e.attrs)) {
-        out.push(" ", k, '="', escapeAttr(v), '"');
-      }
-      if (e.children.length === 0 && e.text.length === 0) {
-        out.push("/>");
-        return;
-      }
-      out.push(">");
-      if (e.children.length > 0) {
-        for (const c of e.children) write2(c);
-      } else {
-        out.push(escapeText(e.text));
-      }
-      out.push("</", e.name, ">");
-    };
-    write2(el11);
-    return out.join("");
-  }
-  function cloneXml(el11) {
-    return {
-      name: el11.name,
-      attrs: { ...el11.attrs },
-      text: el11.text,
-      children: el11.children.map(cloneXml),
-      ...el11.omitWhenEmpty ? { omitWhenEmpty: true } : {}
-    };
-  }
-  function path(el11, ...locals) {
-    let cur = el11;
-    for (const l of locals) {
-      cur = child(cur, l);
-      if (!cur) return void 0;
-    }
-    return cur;
   }
 
   // ../packages/wordinweb-core/src/zip.ts
@@ -27118,6 +27118,52 @@
     const lvl = doc.numberingLevel(id, parseInt(attr(ilvl ?? { name: "", attrs: {}, children: [], text: "" }, "val") ?? "0", 10) || 0);
     return lvl?.format === "bullet" ? "bullet" : "number";
   }
+  function ensureListNum(doc, kind) {
+    for (const [numId2, inst] of doc.numbering.instances) {
+      const lvl = doc.numberingLevel(numId2, 0);
+      if (!lvl) continue;
+      if (kind === "bullet" ? lvl.format === "bullet" : lvl.format === "decimal") return numId2;
+      void inst;
+    }
+    const root = doc.numberingTree(true);
+    if (!root) return null;
+    const w = prefixOf5(root);
+    let maxAbs = -1;
+    let maxNum = 0;
+    for (const c of root.children) {
+      if (localName(c.name) === "abstractNum") {
+        maxAbs = Math.max(maxAbs, parseInt(attr(c, "abstractNumId") ?? "-1", 10));
+      } else if (localName(c.name) === "num") {
+        maxNum = Math.max(maxNum, parseInt(attr(c, "numId") ?? "0", 10));
+      }
+    }
+    const absId = String(maxAbs + 1);
+    const numId = maxNum + 1;
+    const BULLETS = ["\u2022", "\u25CB", "\u25A0"];
+    const levels = Array.from(
+      { length: 9 },
+      (_, i) => el3(`${w}lvl`, { [`${w}ilvl`]: String(i) }, [
+        el3(`${w}start`, { [`${w}val`]: "1" }),
+        el3(`${w}numFmt`, { [`${w}val`]: kind === "bullet" ? "bullet" : i % 3 === 1 ? "lowerLetter" : i % 3 === 2 ? "lowerRoman" : "decimal" }),
+        el3(`${w}lvlText`, { [`${w}val`]: kind === "bullet" ? BULLETS[i % 3] : `%${i + 1}.` }),
+        el3(`${w}lvlJc`, { [`${w}val`]: "left" }),
+        el3(`${w}pPr`, {}, [el3(`${w}ind`, { [`${w}left`]: String(720 * (i + 1)), [`${w}hanging`]: "360" })])
+      ])
+    );
+    let insertAt = root.children.length;
+    for (let i = 0; i < root.children.length; i++) {
+      if (localName(root.children[i].name) === "num") {
+        insertAt = i;
+        break;
+      }
+    }
+    root.children.splice(insertAt, 0, el3(`${w}abstractNum`, { [`${w}abstractNumId`]: absId }, levels));
+    root.children.push(
+      el3(`${w}num`, { [`${w}numId`]: String(numId) }, [el3(`${w}abstractNumId`, { [`${w}val`]: absId })])
+    );
+    doc.markNumberingChanged();
+    return numId;
+  }
   function setListLevel(doc, targets, delta) {
     const paragraphs = /* @__PURE__ */ new Set();
     for (const t of targets) {
@@ -27140,6 +27186,46 @@
       const next = Math.min(8, Math.max(0, cur + delta));
       if (next === cur) continue;
       ilvl.attrs[key] = String(next);
+      touched = true;
+    }
+    if (touched) doc.refresh();
+    return touched;
+  }
+  function setListType(doc, targets, kind) {
+    const paragraphs = /* @__PURE__ */ new Set();
+    for (const t of targets) {
+      const p = paragraphOf(doc, t);
+      if (p) paragraphs.add(p);
+    }
+    if (paragraphs.size === 0) return false;
+    const numId = kind === null ? null : ensureListNum(doc, kind);
+    if (kind !== null && numId === null) return false;
+    let touched = false;
+    for (const pEl of paragraphs) {
+      const w = prefixOf5(pEl);
+      let pPr = pEl.children.find((c) => localName(c.name) === "pPr");
+      if (kind === null) {
+        if (!pPr) continue;
+        const before = pPr.children.length;
+        pPr.children = pPr.children.filter((c) => localName(c.name) !== "numPr");
+        touched = touched || pPr.children.length !== before;
+        continue;
+      }
+      if (!pPr) {
+        pPr = el3(`${w}pPr`);
+        pEl.children.unshift(pPr);
+      }
+      const numPr = el3(`${w}numPr`, {}, [
+        el3(`${w}ilvl`, { [`${w}val`]: "0" }),
+        el3(`${w}numId`, { [`${w}val`]: String(numId) })
+      ]);
+      const existing = pPr.children.findIndex((c) => localName(c.name) === "numPr");
+      if (existing !== -1) {
+        pPr.children[existing] = numPr;
+      } else {
+        const styleIdx = pPr.children.findIndex((c) => localName(c.name) === "pStyle");
+        pPr.children.splice(styleIdx + 1, 0, numPr);
+      }
       touched = true;
     }
     if (touched) doc.refresh();
@@ -29890,6 +29976,15 @@
           this.caret = caret;
           this.selectWordAt(caret);
         }
+        if (this.host.suppressContextMenu) {
+          this.host.onContextMenuRequest?.({
+            x: event.clientX,
+            y: event.clientY,
+            hasSelection: this.hasSelection(),
+            inHeaderFooter: this.inHeaderFooter
+          });
+          return;
+        }
         const menu = document.createElement("div");
         menu.dataset.dxwTextContextMenu = "1";
         menu.setAttribute("role", "menu");
@@ -30921,7 +31016,7 @@
         return true;
       }
       if (command === "size") {
-        void requestNumberPairDialog(this.host.container, {
+        void this.askNumberPair({
           title: "Exact size",
           firstLabel: "Width (pixels)",
           secondLabel: "Height (pixels)",
@@ -30942,7 +31037,7 @@
         return true;
       }
       if (command === "position") {
-        void requestNumberPairDialog(this.host.container, {
+        void this.askNumberPair({
           title: "Page position",
           firstLabel: "X (pixels)",
           secondLabel: "Y (pixels)",
@@ -30964,7 +31059,7 @@
       }
       if (command === "rotate") {
         if (!["shape", "line", "image", "model3d"].includes(context.kind)) return false;
-        void requestTextInputDialog(this.host.container, {
+        void this.askText({
           title: "Rotation",
           label: "Degrees clockwise",
           value: String(drawingRotation(src)),
@@ -30984,7 +31079,7 @@
       }
       if (command === "altText") {
         if (context.kind !== "image" && context.kind !== "model3d") return false;
-        void requestTextInputDialog(this.host.container, {
+        void this.askText({
           title: "Alternative text",
           label: "Describe this object for screen readers",
           value: imageAltText(src)
@@ -31012,7 +31107,7 @@
       }
       if (command === "fill") {
         if (context.kind !== "shape" && context.kind !== "smartArt") return false;
-        void requestColorDialog(this.host.container, {
+        void this.askColor({
           title: "Fill",
           value: context.kind === "smartArt" ? smartArtFillColor(this.host.doc, src, selectedSmartArtNodeIndex ?? 0) : drawingFillColor(src),
           allowNone: true
@@ -31032,7 +31127,7 @@
         const style = drawingLineStyle(src);
         if (!style) return false;
         const title = command === "lineStyle" ? "Line style" : "Outline";
-        void requestLineStyleDialog(this.host.container, {
+        void this.askLineStyle({
           color: style.color,
           width: style.width,
           style: style.dash
@@ -31062,6 +31157,25 @@
     }
     notifyObjectSelection() {
       document.dispatchEvent(new CustomEvent("dxw-object-selection", { detail: this.hasSelectedObject() }));
+    }
+    // ── Prompts ─────────────────────────────────────────────────────────────────
+    // Each defers to the host's provider when one is supplied (so a host can render
+    // these with its own UI toolkit) and otherwise uses the built-in dialog.
+    askText(options) {
+      const provider = this.host.dialogs?.text;
+      return provider ? provider(options) : requestTextInputDialog(this.host.container, options);
+    }
+    askNumberPair(options) {
+      const provider = this.host.dialogs?.numberPair;
+      return provider ? provider(options) : requestNumberPairDialog(this.host.container, options);
+    }
+    askColor(options) {
+      const provider = this.host.dialogs?.color;
+      return provider ? provider(options) : requestColorDialog(this.host.container, options);
+    }
+    askLineStyle(value, title) {
+      const provider = this.host.dialogs?.lineStyle;
+      return provider ? provider({ ...value, title }) : requestLineStyleDialog(this.host.container, value, title);
     }
     /** Restore an object selection after a render replaced its DOM element. */
     reselectDrawing(src) {
@@ -31125,9 +31239,22 @@
     }
     // ---------- clipboard ----------
     /** Selection text in LOGICAL (source) order, newlines at paragraph
-     * boundaries — so copied bidi/RTL text isn't mirror-reversed. */
+     * boundaries — so copied bidi/RTL text isn't mirror-reversed. Public so a
+     * host that owns the context menu can implement Copy/Cut against it. */
     selectionText() {
       return selectionTextLogical(this.host.doc, this.getSelectionSegments());
+    }
+    /**
+     * Deletes the current selection as one undoable edit. The counterpart to
+     * `selectionText()` for a host-implemented Cut: read the text, write it to
+     * the clipboard, then call this. Returns false when nothing was selected.
+     */
+    deleteSelection() {
+      if (!this.hasSelection()) return false;
+      this.host.history?.checkpoint();
+      this.removeSelectedText();
+      this.commit();
+      return true;
     }
     /** Insert clipboard text at the caret. Newlines split into paragraph breaks;
      * both text and the new marks route through the suggesting-aware cores so
@@ -32022,17 +32149,21 @@
       }
       const surface = el11.parentElement;
       surface.appendChild(overlay);
-      const zoom = this.host.zoom ?? 1;
-      const surfaceRect = surface.getBoundingClientRect();
-      const objectRect = el11.getBoundingClientRect();
-      bar.style.left = `${(objectRect.left - surfaceRect.left) / zoom}px`;
-      bar.style.top = `${(objectRect.top - surfaceRect.top) / zoom - 30}px`;
-      surface.appendChild(bar);
-      const pageWidth = parseFloat(surface.style.width) || surfaceRect.width / zoom;
-      const left = Math.max(0, Math.min(parseFloat(bar.style.left), pageWidth - bar.offsetWidth));
-      bar.style.left = `${left}px`;
       this.imageOverlay = overlay;
-      this.imageToolbar = bar;
+      if (this.host.suppressObjectToolbar) {
+        this.imageToolbar = null;
+      } else {
+        const zoom = this.host.zoom ?? 1;
+        const surfaceRect = surface.getBoundingClientRect();
+        const objectRect = el11.getBoundingClientRect();
+        bar.style.left = `${(objectRect.left - surfaceRect.left) / zoom}px`;
+        bar.style.top = `${(objectRect.top - surfaceRect.top) / zoom - 30}px`;
+        surface.appendChild(bar);
+        const pageWidth = parseFloat(surface.style.width) || surfaceRect.width / zoom;
+        const left = Math.max(0, Math.min(parseFloat(bar.style.left), pageWidth - bar.offsetWidth));
+        bar.style.left = `${left}px`;
+        this.imageToolbar = bar;
+      }
       this.notifyObjectSelection();
       this.focusText();
     }
@@ -32151,7 +32282,7 @@
       };
       button("Edit text", "Edit watermark text", () => {
         const cur = wordArtText(src);
-        void requestTextInputDialog(this.host.container, {
+        void this.askText({
           title: "Watermark text",
           value: cur
         }).then((next) => {
@@ -32173,7 +32304,7 @@
       bar.appendChild(sep2);
       button("Rotate", "Set rotation (degrees)", () => {
         const cur = wordArtRotation(src);
-        void requestTextInputDialog(this.host.container, {
+        void this.askText({
           title: "Watermark rotation",
           label: "Degrees clockwise",
           value: String(cur),
@@ -34440,6 +34571,90 @@
     return /\/charts\/(?:_rels\/)?chart[^/]*\.xml(?:\.rels)?$/.test(name) || /\/embeddings\/Microsoft_Excel_Worksheet[^/]*\.xlsx$/.test(name) || /\/diagrams\/(?:data|layout|quickStyle|colors|drawing)\d+\.xml$/.test(name) || /\/media\/model3d\d+\.glb$/.test(name) || /\/embeddings\/oleObject\d+\.bin$/.test(name) || /\/embeddings\/Microsoft_Word_Document\d*\.docx$/.test(name);
   }
 
+  // ../packages/wordinweb-core/src/edit/links.ts
+  function prefixOf9(e) {
+    return e.name.includes(":") ? e.name.slice(0, e.name.indexOf(":") + 1) : "";
+  }
+  function hyperlinkOf(doc, t) {
+    let cur = doc.findParentOf(t);
+    while (cur && localName(cur.name) !== "p") {
+      if (localName(cur.name) === "hyperlink") return cur;
+      cur = doc.findParentOf(cur);
+    }
+    return null;
+  }
+  function setLink(doc, segments, url) {
+    if (!url || segments.length === 0) return false;
+    const existingT = segments.find((s) => s.t)?.t;
+    const existing = existingT ? hyperlinkOf(doc, existingT) : null;
+    if (existing) {
+      const rid = Object.entries(existing.attrs).find(([k]) => localName(k) === "id")?.[1];
+      if (rid && doc.setRelTarget(rid, url)) {
+        doc.refresh();
+        return true;
+      }
+      return false;
+    }
+    const ranges = applyRunFormat(doc, segments, {});
+    if (ranges.length === 0) return false;
+    const runsByPara = /* @__PURE__ */ new Map();
+    for (const range of ranges) {
+      const rEl = doc.findParentOf(range.t);
+      if (!rEl || localName(rEl.name) !== "r") continue;
+      const pEl = doc.findParentOf(rEl);
+      if (!pEl || localName(pEl.name) !== "p") continue;
+      const list = runsByPara.get(pEl) ?? [];
+      if (!list.includes(rEl)) list.push(rEl);
+      runsByPara.set(pEl, list);
+    }
+    if (runsByPara.size === 0) return false;
+    const relId = doc.addHyperlinkRel(url);
+    for (const [pEl, runs] of runsByPara) {
+      const w = prefixOf9(pEl);
+      const first = pEl.children.indexOf(runs[0]);
+      for (const rEl of runs) {
+        let rPr = rEl.children.find((c) => localName(c.name) === "rPr");
+        if (!rPr) {
+          rPr = { name: `${w}rPr`, attrs: {}, children: [], text: "" };
+          rEl.children.unshift(rPr);
+        }
+        if (!rPr.children.some((c) => localName(c.name) === "rStyle")) {
+          rPr.children.unshift({ name: `${w}rStyle`, attrs: { [`${w}val`]: "Hyperlink" }, children: [], text: "" });
+        }
+      }
+      const link = {
+        name: `${w}hyperlink`,
+        attrs: { "r:id": relId, [`${w}history`]: "1" },
+        children: runs,
+        text: ""
+      };
+      pEl.children = pEl.children.filter((c) => !runs.includes(c));
+      pEl.children.splice(first, 0, link);
+      if (!pEl.attrs["xmlns:r"] && !doc.findParentOf(pEl)) {
+      }
+    }
+    doc.refresh();
+    return true;
+  }
+  function removeLink(doc, t) {
+    const h = hyperlinkOf(doc, t);
+    if (!h) return false;
+    const pEl = doc.findParentOf(h);
+    if (!pEl) return false;
+    const idx = pEl.children.indexOf(h);
+    for (const rEl of h.children) {
+      const rPr = rEl.children.find((c) => localName(c.name) === "rPr");
+      if (rPr) {
+        rPr.children = rPr.children.filter(
+          (c) => !(localName(c.name) === "rStyle" && attr(c, "val") === "Hyperlink")
+        );
+      }
+    }
+    pEl.children.splice(idx, 1, ...h.children);
+    doc.refresh();
+    return true;
+  }
+
   // ../packages/wordinweb-core/src/edit/find.ts
   function paragraphsIn(doc) {
     const out = [];
@@ -34518,6 +34733,9 @@
   // src/js/headless.ts
   function xmlEscape(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function blankDocxBytes() {
+    return docxBytes("");
   }
   function docxBytes(text) {
     const body = text && text.length ? `<w:p><w:r><w:t xml:space="preserve">${xmlEscape(text)}</w:t></w:r></w:p>` : `<w:p><w:r><w:t xml:space="preserve"></w:t></w:r></w:p>`;
@@ -34673,48 +34891,27 @@
   };
 
   // src/js/index.ts
-  function blankDocxBytes() {
-    const files = {
-      "[Content_Types].xml": strToU8(
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
-      ),
-      "_rels/.rels": strToU8(
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
-      ),
-      "word/document.xml": strToU8(
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve"></w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>`
-      )
-    };
-    return zipSync(files);
-  }
-  var DocxEditorController = class {
+  var DocxViewerController = class {
     constructor(host, options = {}) {
       __publicField(this, "host");
       __publicField(this, "container");
-      __publicField(this, "opts");
       __publicField(this, "doc", null);
       __publicField(this, "layout", null);
       __publicField(this, "handle", null);
-      __publicField(this, "editor", null);
-      __publicField(this, "history", null);
       __publicField(this, "measurer", createMeasurer());
       __publicField(this, "zoom");
-      __publicField(this, "editable");
       __publicField(this, "onChange", null);
-      __publicField(this, "onStateChange", null);
-      __publicField(this, "selListener", null);
       this.host = host;
-      this.opts = options || {};
-      this.zoom = this.opts.zoom ?? 1;
-      this.editable = !this.opts.readOnly;
-      this.onChange = this.opts.onChange ?? null;
-      this.onStateChange = this.opts.onStateChange ?? null;
+      this.zoom = options.zoom ?? 1;
+      this.onChange = options.onChange ?? null;
       this.container = document.createElement("div");
       this.container.className = "docx-surface";
       this.container.style.cssText = "width:100%;height:100%;overflow:auto;background:#f3f3f3;";
       this.host.appendChild(this.container);
-      this.selListener = () => this.onStateChange?.();
-      document.addEventListener("dxw-selection", this.selListener);
+    }
+    /** Whether the interaction layer is active. Always false for a viewer. */
+    get interactive() {
+      return false;
     }
     /** Re-layout + re-paint after a model change; returns the page count. */
     rerender(dirtyBlock, _scope, dirtySource) {
@@ -34725,55 +34922,44 @@
         dirtyHint: dirtyBlock,
         dirtySource
       });
-      const prev = this.handle;
       this.handle = renderToDom(this.doc, this.layout, this.container, {
         zoom: this.zoom,
-        interactive: this.editable,
+        interactive: this.interactive,
         virtualize: true
-      }, prev);
+      }, this.handle);
       this.container.scrollTop = scrollTop;
       this.container.scrollLeft = scrollLeft;
-      this.editor?.afterRender?.();
+      this.afterRender();
       this.onChange?.();
-      this.onStateChange?.();
       return this.layout.pages.length;
     }
-    mountEditor() {
-      if (!this.editable) return;
-      this.history = new EditHistory(this.doc);
-      const self = this;
-      const config = {
-        doc: this.doc,
-        container: this.container,
-        getHandle: () => self.handle,
-        rerender: (dirtyBlock, scope, dirtySource) => self.rerender(dirtyBlock, scope, dirtySource),
-        zoom: this.zoom,
-        history: this.history,
-        onFormatShortcut: (kind) => self.applyMark(kind),
-        onStyleShortcut: (styleId) => self.applyStyle(styleId),
-        onTextCommand: (command) => self.textCommand(command)
-      };
-      this.editor = new DocxEditor(config);
-      this.editor.attach?.();
+    /** Hook for subclasses to re-sync their interaction layer after a paint. */
+    afterRender() {
     }
-    // ── Public API (mirrors the Tesserae wrapper's method surface) ──────────────
-    /** Load a .docx (ArrayBuffer/Uint8Array) and render it. */
+    /** Called after a new document is installed; subclasses attach editing here. */
+    afterLoad() {
+    }
+    /** Called before the current document is replaced or torn down. */
+    beforeUnload() {
+    }
+    // ── Document I/O ────────────────────────────────────────────────────────────
+    /** Load a .docx (ArrayBuffer/Uint8Array) and paint it. */
     loadBuffer(data) {
       const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-      this.teardownEditor();
+      this.beforeUnload();
       this.doc = DocxDocument.load(bytes);
       this.layout = null;
       this.rerender();
-      this.mountEditor();
+      this.afterLoad();
       return Promise.resolve();
     }
     /** Start a fresh document, optionally seeded with a single line of text. */
     newDocument(text) {
-      this.teardownEditor();
+      this.beforeUnload();
       this.doc = DocxDocument.load(text && text.length ? docxBytes(text) : blankDocxBytes());
       this.layout = null;
       this.rerender();
-      this.mountEditor();
+      this.afterLoad();
     }
     /** Serialize the current document back to .docx bytes. */
     saveBytes() {
@@ -34781,27 +34967,11 @@
     }
     /** Serialize to a Blob for download. */
     saveBlob() {
-      const bytes = this.saveBytes();
-      return Promise.resolve(new Blob([bytes], {
+      return Promise.resolve(new Blob([this.saveBytes()], {
         type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
       }));
     }
-    /** Current selection's run format (bold/italic/underline/…), or null. */
-    getSelectionFormat() {
-      if (!this.editor) return null;
-      const segs = this.editor.getSelectionSegments?.() ?? [];
-      if (segs.length === 0) return null;
-      return summarizeSelection(segs);
-    }
-    isBold() {
-      return this.getSelectionFormat()?.bold === true;
-    }
-    isItalic() {
-      return this.getSelectionFormat()?.italic === true;
-    }
-    isUnderline() {
-      return this.getSelectionFormat()?.underline === true;
-    }
+    // ── Queries ──────────────────────────────────────────────────────────────────
     getPageCount() {
       return this.layout ? this.layout.pages.length : 0;
     }
@@ -34812,20 +34982,151 @@
       const t = this.getText().trim();
       return t.length === 0 ? 0 : t.split(/\s+/).length;
     }
-    setReadOnly(readOnly) {
-      this.editable = !readOnly;
-      if (readOnly) this.teardownEditor();
-      this.rerender();
-      if (this.editable && !this.editor) this.mountEditor();
+    getZoom() {
+      return this.zoom;
     }
     setZoom(zoom) {
       this.zoom = zoom;
       this.rerender();
     }
-    /** Toolbar mark toggle (bold/italic/underline), reusing the shortcut path. */
+    /** Scroll the surface so that 1-based `page` is at the top. */
+    scrollToPage(page) {
+      const pages = this.container.querySelectorAll(".dxw-page");
+      const el11 = pages[Math.max(0, Math.min(page, pages.length) - 1)];
+      if (el11) this.container.scrollTop = el11.offsetTop;
+    }
+    /** 1-based index of the page currently filling most of the viewport. */
+    getCurrentPage() {
+      const pages = this.container.querySelectorAll(".dxw-page");
+      const mid = this.container.scrollTop + this.container.clientHeight / 2;
+      for (let i = 0; i < pages.length; i++) {
+        const el11 = pages[i];
+        if (mid >= el11.offsetTop && mid < el11.offsetTop + el11.offsetHeight) return i + 1;
+      }
+      return pages.length > 0 ? 1 : 0;
+    }
+    destroy() {
+      this.beforeUnload();
+      try {
+        this.handle?._stopVirtualizer?.();
+      } catch {
+      }
+      if (this.container && this.container.parentNode) this.container.parentNode.removeChild(this.container);
+      this.doc = this.layout = this.handle = null;
+    }
+  };
+  var DocxEditorController = class extends DocxViewerController {
+    constructor(host, options = {}) {
+      super(host, options);
+      __publicField(this, "editor", null);
+      __publicField(this, "history", null);
+      __publicField(this, "opts");
+      __publicField(this, "onStateChange", null);
+      __publicField(this, "selListener", null);
+      __publicField(this, "objListener", null);
+      this.opts = options || {};
+      this.onStateChange = this.opts.onStateChange ?? null;
+      this.selListener = () => this.onStateChange?.();
+      document.addEventListener("dxw-selection", this.selListener);
+      this.objListener = (e) => this.opts.onObjectSelection?.(!!e.detail);
+      document.addEventListener("dxw-object-selection", this.objListener);
+    }
+    get interactive() {
+      return true;
+    }
+    afterRender() {
+      this.editor?.afterRender?.();
+      this.onStateChange?.();
+    }
+    afterLoad() {
+      this.mountEditor();
+    }
+    beforeUnload() {
+      try {
+        this.editor?.detach?.();
+      } catch {
+      }
+      this.editor = null;
+    }
+    /** Bridges the host's prompt providers onto the core's dialog contract. */
+    buildDialogs() {
+      const p = this.opts.prompts;
+      if (!p) return void 0;
+      const dialogs = {};
+      if (p.text) {
+        dialogs.text = (o) => p.text(o.title, o.label ?? "", o.value ?? "");
+      }
+      if (p.numberPair) {
+        dialogs.numberPair = (o) => p.numberPair(o.title, o.firstLabel, o.secondLabel, o.value.first, o.value.second);
+      }
+      if (p.color) {
+        dialogs.color = (o) => p.color(o.title, o.value, !!o.allowNone);
+      }
+      if (p.lineStyle) {
+        dialogs.lineStyle = (o) => p.lineStyle(o.title, o.color, o.width, o.style).then((r) => r ? { color: r.color, width: r.width, style: r.style } : null);
+      }
+      return dialogs;
+    }
+    mountEditor() {
+      this.history = new EditHistory(this.doc);
+      const self = this;
+      this.editor = new DocxEditor({
+        doc: this.doc,
+        container: this.container,
+        getHandle: () => self.handle,
+        rerender: (dirtyBlock, scope, dirtySource) => self.rerender(dirtyBlock, scope, dirtySource),
+        zoom: this.zoom,
+        history: this.history,
+        onFormatShortcut: (kind) => self.applyMark(kind),
+        onStyleShortcut: (styleId) => self.applyStyle(styleId),
+        onTextCommand: (command) => self.textCommand(command),
+        // Chrome the host owns instead of the core:
+        suppressContextMenu: !!this.opts.onContextMenu,
+        onContextMenuRequest: (info) => self.opts.onContextMenu?.(info.x, info.y, info.hasSelection),
+        suppressObjectToolbar: true,
+        dialogs: this.buildDialogs()
+      });
+      this.editor.attach?.();
+    }
+    // ── Selection state (for host toolbars) ─────────────────────────────────────
+    segments() {
+      return this.editor?.getSelectionSegments?.() ?? [];
+    }
+    getSelectionFormat() {
+      const segs = this.segments();
+      return segs.length === 0 ? null : summarizeSelection(segs);
+    }
+    isBold() {
+      return this.getSelectionFormat()?.bold === true;
+    }
+    isItalic() {
+      return this.getSelectionFormat()?.italic === true;
+    }
+    isUnderline() {
+      return this.getSelectionFormat()?.underline === true;
+    }
+    hasSelection() {
+      return this.segments().length > 0;
+    }
+    hasSelectedObject() {
+      return this.editor?.hasSelectedObject?.() ?? false;
+    }
+    /** The selected drawing's kind ("image"/"shape"/"line"/…), or null. */
+    getSelectedObjectKind() {
+      return this.editor?.getSelectedObjectContext?.()?.kind ?? null;
+    }
+    /** Runs one of the core's selected-object commands (wrap/size/rotate/…). */
+    runObjectCommand(command) {
+      return this.editor?.runSelectedObjectCommand?.(command) ?? false;
+    }
+    /** Arranges the selected object (bring to front, align, …). */
+    arrangeObject(action) {
+      return this.editor?.arrangeSelectedObject?.(action) ?? false;
+    }
+    // ── Commands ────────────────────────────────────────────────────────────────
+    /** Mark toggle (bold/italic/underline) over the current selection. */
     applyMark(kind) {
-      if (!this.editor) return;
-      const segs = this.editor.getSelectionSegments?.() ?? [];
+      const segs = this.segments();
       if (segs.length === 0) return;
       const selectedAll = this.editor.isEntireDocumentSelected?.() ?? false;
       const fmt = summarizeSelection(segs);
@@ -34836,31 +35137,89 @@
       if (selectedAll) this.editor.selectAll?.();
       else if (formatted && formatted.length > 0) this.editor.selectRanges?.(formatted);
     }
+    /** Paragraph targets: the selected paragraphs, else the caret's paragraph. */
+    paragraphTargets() {
+      const segs = this.segments();
+      if (segs.length > 0) return segs.map((s) => s.t).filter(Boolean);
+      const caret = this.editor?.getCaretTarget?.();
+      return caret ? [caret.t] : [];
+    }
     /** Apply a paragraph style (e.g. "Heading1", or null for Normal). */
     applyStyle(styleId) {
-      if (!this.editor) return;
-      const caret = this.editor.getCaretTarget?.();
-      const segs = this.editor.getSelectionSegments?.() ?? [];
-      const targets = segs.length > 0 ? segs.map((s) => s.t).filter(Boolean) : caret ? [caret.t] : [];
+      const targets = this.paragraphTargets();
       if (targets.length === 0) return;
       this.history?.checkpoint?.();
       if (setParagraphStyle(this.doc, targets, styleId)) this.rerender();
     }
-    /** Text/paragraph commands: alignment + lists. */
+    /** Alignment and list commands (also the core's keyboard/menu command sink). */
     textCommand(command) {
-      if (!this.editor) return;
-      const caret = this.editor.getCaretTarget?.();
-      const segs = this.editor.getSelectionSegments?.() ?? [];
-      const targets = segs.length > 0 ? segs.map((s) => s.t).filter(Boolean) : caret ? [caret.t] : [];
+      const targets = this.paragraphTargets();
       if (targets.length === 0) return;
-      this.history?.checkpoint?.();
       if (command === "alignLeft" || command === "alignCenter" || command === "alignRight" || command === "justify") {
         const a = command === "alignLeft" ? "left" : command === "alignCenter" ? "center" : command === "alignRight" ? "right" : "both";
+        this.history?.checkpoint?.();
         if (setParagraphAlignment(this.doc, targets, a)) this.rerender();
+        return;
+      }
+      if (command === "bullet" || command === "number") {
+        this.history?.checkpoint?.();
+        if (setListType(this.doc, targets, command)) this.rerender();
+        return;
       }
     }
     setAlignment(which) {
       this.textCommand(which === "justify" ? "justify" : "align" + which.charAt(0).toUpperCase() + which.slice(1));
+    }
+    setListType(kind) {
+      this.textCommand(kind);
+    }
+    /** Turns the selection into a hyperlink, or clears it when `url` is empty. */
+    setSelectionLink(url) {
+      const segs = this.segments();
+      if (segs.length === 0) return false;
+      this.history?.checkpoint?.();
+      let ok;
+      if (url && url.length) {
+        ok = setLink(this.doc, segs, url);
+      } else {
+        ok = false;
+        for (const seg of segs) {
+          if (seg.t && removeLink(this.doc, seg.t)) ok = true;
+        }
+      }
+      if (ok) this.rerender();
+      return ok;
+    }
+    /** The selection's plain text (logical order), for a host-owned Copy/Cut. */
+    getSelectionText() {
+      return this.editor?.selectionText?.() ?? "";
+    }
+    /** Copies the selection to the clipboard; resolves false if nothing/blocked. */
+    copySelection() {
+      const text = this.getSelectionText();
+      if (!text || !navigator.clipboard?.writeText) return Promise.resolve(false);
+      return navigator.clipboard.writeText(text).then(() => true, () => false);
+    }
+    /** Copies then deletes the selection as one undoable edit. */
+    cutSelection() {
+      const text = this.getSelectionText();
+      if (!text || !navigator.clipboard?.writeText) return Promise.resolve(false);
+      return navigator.clipboard.writeText(text).then(() => {
+        const removed = this.editor?.deleteSelection?.() ?? false;
+        if (removed) this.rerender();
+        return removed;
+      }, () => false);
+    }
+    /** Pastes clipboard text at the caret; resolves false if blocked/empty. */
+    pasteFromClipboard() {
+      if (!navigator.clipboard?.readText) return Promise.resolve(false);
+      return navigator.clipboard.readText().then((text) => {
+        if (!text) return false;
+        return this.editor?.insertText?.(text) ?? false;
+      }, () => false);
+    }
+    selectAll() {
+      this.editor?.selectAll?.();
     }
     undo() {
       if (this.history?.undo?.(this.doc)) this.rerender();
@@ -34868,28 +35227,20 @@
     redo() {
       if (this.history?.redo?.(this.doc)) this.rerender();
     }
-    teardownEditor() {
-      try {
-        this.editor?.detach?.();
-      } catch {
-      }
-      this.editor = null;
-    }
     destroy() {
       if (this.selListener) {
         document.removeEventListener("dxw-selection", this.selListener);
         this.selListener = null;
       }
-      this.teardownEditor();
-      try {
-        this.handle?._stopVirtualizer?.();
-      } catch {
+      if (this.objListener) {
+        document.removeEventListener("dxw-object-selection", this.objListener);
+        this.objListener = null;
       }
-      if (this.container && this.container.parentNode) this.container.parentNode.removeChild(this.container);
-      this.doc = this.layout = this.handle = null;
+      super.destroy();
     }
   };
   globalThis.docxeditor = {
+    DocxViewerController,
     DocxEditorController,
     DocxHeadless,
     blankDocxBytes

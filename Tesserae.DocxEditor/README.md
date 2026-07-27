@@ -13,13 +13,21 @@ and embedded through `tps.json`, so there is **no preload step**: referencing th
 dotnet add package Tesserae.DocxEditor
 ```
 
-Two faces are exposed:
+Three faces are exposed:
 
-- **`DocxEditor`** — a visual, editable, page-exact component (a Tesserae `IComponent`) with a toolbar
-  composed entirely from Tesserae components. Open a `.docx`, edit it, save it back — round-tripping
-  the real OOXML (fonts, styles, tables, headers/footers, …).
+- **`DocxViewer`** — a **read-only**, page-exact component. The engine's editing layer is never
+  constructed, so the document is inert: no caret, no selection editing. Its toolbar is just zoom and
+  page navigation.
+- **`DocxEditor`** — an **editable**, page-exact WYSIWYG component. Open a `.docx`, edit it, save it
+  back — round-tripping the real OOXML (fonts, styles, tables, headers/footers, …).
 - **`DocxDocument`** — a headless, no-DOM programmatic API for reading, editing, templating and saving
   documents with no UI.
+
+**All chrome is Tesserae.** Only the engine's *content rendering* and direct-manipulation affordances
+(caret, selection rectangles, drawing handles) are used. The toolbar, the right-click menu (a Tesserae
+`ContextMenu`), the prompts the object commands need (Tesserae `Dialog`s) and the bar for a selected
+image or shape are all Tesserae components; the engine's own DOM menus, floating toolbars and dialogs
+are suppressed.
 
 ## Why WordInWeb
 
@@ -29,18 +37,19 @@ absolutely-positioned DOM. In head-to-head testing against real Word output it r
 list markers, headers/footers and complex layouts far more faithfully than a ProseMirror
 continuous-flow editor.
 
-## Usage — the visual editor
+## Usage — the viewer and the editor
 
 ```csharp
 using Tesserae.DocxEditor;
 using static Tesserae.UI;
 
+// Read-only: the editing layer is never built.
+var viewer = DOCX.Viewer(arrayBuffer);
+
+// Editable:
 var editor = DOCX.Editor()
     .WithText("Type here, use the toolbar, then download as .docx.")
     .OnChange(() => Console.WriteLine("document changed"));
-
-// Or a read-only, page-exact viewer seeded with a .docx ArrayBuffer:
-// var viewer = DOCX.Viewer(arrayBuffer);
 
 document.body.appendChild(
     Stack().S().Children(
@@ -52,26 +61,38 @@ document.body.appendChild(
 );
 ```
 
-`DocxEditor` is a regular `IComponent`, so the usual Tesserae sizing helpers
-(`.W()`, `.H()`, `.WS()`, `.HS()`, `.S()`, `.Grow()`, …) apply. Pass `NoToolbar()` to supply your own
-toolbar, `ReadOnly()` for a viewer.
+Both are regular `IComponent`s, so the usual Tesserae sizing helpers
+(`.W()`, `.H()`, `.WS()`, `.HS()`, `.S()`, `.Grow()`, …) apply, and both accept `NoToolbar()` if you
+want to supply your own.
 
-### `DocxEditor` API
+### `DocxViewer` API (read-only)
 
 | Area         | Methods |
 |--------------|---------|
-| Setup        | `WithText(text)`, `WithDocx(arrayBuffer)`, `ReadOnly(bool)`, `NoToolbar()`, `OnChange(handler)`, `OnReady(handler)` |
+| Setup        | `WithDocx(arrayBuffer)`, `WithZoom(factor)`, `NoToolbar()`, `OnChange(handler)`, `OnReady(handler)` |
+| Documents    | `Load(arrayBuffer, onLoaded?)`, `Save(onSaved)`, `Download(filename)`, `GetText()`, `GetWordCount()`, `GetPageCount()` |
+| View         | `SetZoom(factor)`, `GetZoom()`, `ScrollToPage(page)`, `GetCurrentPage()` |
+| Escape hatch | `Controller` — the raw `DocxViewerController` JS instance |
+
+### `DocxEditor` API (editable)
+
+| Area         | Methods |
+|--------------|---------|
+| Setup        | `WithText(text)`, `WithDocx(arrayBuffer)`, `NoToolbar()`, `NoContextMenu()`, `OnChange(handler)`, `OnReady(handler)` |
 | Documents    | `Load(arrayBuffer, onLoaded?)`, `NewDocument(text?)`, `Save(onSaved)`, `Download(filename)`, `GetText()`, `GetWordCount()`, `GetPageCount()` |
 | Marks        | `ToggleBold()`, `ToggleItalic()`, `ToggleUnderline()` |
-| Paragraph    | `SetAlignment("left"\|"center"\|"right"\|"justify")`, `ApplyStyle(styleId)` |
+| Paragraph    | `SetAlignment("left"\|"center"\|"right"\|"justify")`, `SetListType("bullet"\|"number")`, `ApplyStyle(styleId)` |
+| Selection    | `HasSelection()`, `SelectAll()` |
 | View         | `SetZoom(factor)` |
 | History      | `Undo()`, `Redo()` |
 | Escape hatch | `Controller` — the raw `DocxEditorController` JS instance |
 
-The built-in toolbar (Bold/Italic/Underline, alignment, paragraph-style dropdown, undo/redo, live
-word + page count) is built from Tesserae `Button`/`Dropdown`/`Stack` components and reflects the
-current selection's formatting. The full WordInWeb command set (tables, images, lists, comments,
-footnotes, find/replace, track-changes, …) is reachable through `Controller`.
+The editor's toolbar (Bold/Italic/Underline, alignment, lists, paragraph-style dropdown, undo/redo,
+live word + page count) is built from Tesserae `Button`/`Dropdown`/`Stack` components and reflects the
+current selection's formatting. Right-clicking the document opens a Tesserae `ContextMenu`
+(copy/cut/paste, marks, link, lists, alignment, select-all); pass `NoContextMenu()` to drop it. The
+full WordInWeb command set (tables, images, comments, footnotes, find/replace, track-changes, …) is
+reachable through `Controller`.
 
 ## Usage — the headless API
 
@@ -105,7 +126,7 @@ Debug builds and the minified one for Release):
 
 | File | Global | Contents |
 |------|--------|----------|
-| `assets/js/docx-editor.js` | `window.docxeditor` | the WordInWeb core (parser + Word-parity layout/pagination + editing), the vanilla `DocxEditorController`, and the headless `DocxHeadless` API (see `src/js/index.ts`) |
+| `assets/js/docx-editor.js` | `window.docxeditor` | the WordInWeb core (parser + Word-parity layout/pagination + editing), the vanilla `DocxViewerController` / `DocxEditorController`, and the headless `DocxHeadless` API (see `src/js/index.ts`) |
 
 The bundle is **self-contained by design**: everything is inlined — no external imports, no runtime
 network/CDN, no WASM, and no JS UI framework. WordInWeb's layout metrics are embedded in the core, so
@@ -125,6 +146,19 @@ cd ../../Tesserae.DocxEditor && npm install && npm run bundle
 # Build the NuGet package (also re-runs the bundle step):
 dotnet build
 ```
+
+## Keeping the chrome Tesserae-only
+
+The vendored core exposes opt-in `EditorHost` hooks that this wrapper sets so the engine draws no UI
+of its own:
+
+| Hook | Effect |
+| --- | --- |
+| `suppressContextMenu` + `onContextMenuRequest` | The engine still normalizes the selection and calls `preventDefault`, then hands the coordinates to the host instead of building its own DOM menu. |
+| `suppressObjectToolbar` | The engine draws a selected drawing's border, resize handles and move grip (direct manipulation) but not its floating wrap/size toolbar. |
+| `dialogs` | The object commands (exact size, page position, rotation, alt text, fill, outline) prompt through host-supplied providers instead of the engine's built-in dialogs. |
+
+Each hook defaults to off, so other consumers of the core keep the built-in behavior.
 
 ## Scope note
 
