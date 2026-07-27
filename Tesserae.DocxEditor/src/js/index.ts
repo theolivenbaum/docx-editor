@@ -363,9 +363,11 @@ export class DocxEditorController extends DocxViewerController {
     const targets = this.paragraphTargets();
     if (targets.length === 0) return;
     if (command === "alignLeft" || command === "alignCenter" || command === "alignRight" || command === "justify") {
+      // ParagraphAlignment is "left" | "center" | "right" | "justify" — the core maps
+      // "justify" to OOXML's w:jc val="both" itself, so don't pre-translate it here.
       const a = command === "alignLeft" ? "left"
         : command === "alignCenter" ? "center"
-          : command === "alignRight" ? "right" : "both";
+          : command === "alignRight" ? "right" : "justify";
       this.history?.checkpoint?.();
       if (setParagraphAlignment(this.doc, targets as any, a as any)) this.rerender();
       return;

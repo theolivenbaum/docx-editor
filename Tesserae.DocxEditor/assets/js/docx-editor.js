@@ -35156,7 +35156,7 @@
       const targets = this.paragraphTargets();
       if (targets.length === 0) return;
       if (command === "alignLeft" || command === "alignCenter" || command === "alignRight" || command === "justify") {
-        const a = command === "alignLeft" ? "left" : command === "alignCenter" ? "center" : command === "alignRight" ? "right" : "both";
+        const a = command === "alignLeft" ? "left" : command === "alignCenter" ? "center" : command === "alignRight" ? "right" : "justify";
         this.history?.checkpoint?.();
         if (setParagraphAlignment(this.doc, targets, a)) this.rerender();
         return;
