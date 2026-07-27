@@ -1,0 +1,12 @@
+{
+  "name": "tesserae-wordinweb-bundle",
+  "private": true,
+  "type": "module",
+  "description": "Build tooling that bundles the WordInWeb core + vanilla controller into a self-contained browser-global JS for the Tesserae.WordInWeb C# wrapper.",
+  "scripts": {
+    "bundle": "node build/bundle.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.23.0"
+  }
+}

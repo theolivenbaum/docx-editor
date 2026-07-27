@@ -1,0 +1,63 @@
+{
+    "outputFormatting": "Both",
+    "resources": [
+        {
+            "name": "Tesserae.WordInWeb.js",
+            "files": [
+                "$(OutDir)h5/Tesserae.WordInWeb.js"
+            ]
+        },
+        {
+            "name": "Tesserae.WordInWeb.meta.js",
+            "files": [
+                "$(OutDir)h5/Tesserae.WordInWeb.meta.js"
+            ]
+        },
+        {
+            "name": "Tesserae.WordInWeb.min.js",
+            "files": [
+                "$(OutDir)h5/Tesserae.WordInWeb.min.js"
+            ]
+        },
+        {
+            "name": "Tesserae.WordInWeb.meta.min.js",
+            "files": [
+                "$(OutDir)h5/Tesserae.WordInWeb.meta.min.js"
+            ]
+        },
+        {
+            "name": "wordinweb.js",
+            "files": [
+                "assets/js/wordinweb.js"
+            ],
+            "output": "assets/js"
+        },
+        {
+            "name": "wordinweb.min.js",
+            "files": [
+                "assets/js/wordinweb.min.js"
+            ],
+            "output": "assets/js"
+        }
+    ],
+    "cleanOutputFolderBeforeBuildPattern": "*.*",
+    "loader": {
+        "type": "Global"
+    },
+    "generateTypeScript": false,
+    "generateDocumentation": "None",
+    "rules": {
+        "anonymousType": "Plain",
+        "arrayIndex": "Managed",
+        "autoProperty": "Plain",
+        "boxing": "Managed",
+        "externalCast": "Plain",
+        "inlineComment": "Plain",
+        "integer": "Managed",
+        "lambda": "Plain",
+        "useShortForms": true
+    },
+    "sourceMap": {
+        "enabled": false
+    }
+}
