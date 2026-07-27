@@ -73,6 +73,7 @@ export class WordInWebController {
 
   public onChange: (() => void) | null = null;
   public onStateChange: (() => void) | null = null;
+  private selListener: (() => void) | null = null;
 
   constructor(host: HTMLElement, options: WordInWebOptions = {}) {
     this.host = host;
@@ -86,6 +87,12 @@ export class WordInWebController {
     this.container.className = "wiw-surface";
     this.container.style.cssText = "width:100%;height:100%;overflow:auto;background:#f3f3f3;";
     this.host.appendChild(this.container);
+
+    // The core editor dispatches "dxw-selection" on the document whenever the
+    // caret/selection changes; reflect that into onStateChange so the host
+    // toolbar can update active-state (bold/italic/underline).
+    this.selListener = () => this.onStateChange?.();
+    document.addEventListener("dxw-selection", this.selListener);
   }
 
   /** Re-layout + re-paint after a model change; returns the page count. */
@@ -166,6 +173,17 @@ export class WordInWebController {
     }));
   }
 
+  /** Current selection's run format (bold/italic/underline/…), or null. */
+  getSelectionFormat(): any {
+    if (!this.editor) return null;
+    const segs = this.editor.getSelectionSegments?.() ?? [];
+    if (segs.length === 0) return null;
+    return summarizeSelection(segs);
+  }
+  isBold(): boolean { return this.getSelectionFormat()?.bold === true; }
+  isItalic(): boolean { return this.getSelectionFormat()?.italic === true; }
+  isUnderline(): boolean { return this.getSelectionFormat()?.underline === true; }
+
   getPageCount(): number { return this.layout ? this.layout.pages.length : 0; }
   getText(): string { return this.container ? (this.container.innerText || "") : ""; }
   getWordCount(): number {
@@ -238,6 +256,7 @@ export class WordInWebController {
   }
 
   destroy(): void {
+    if (this.selListener) { document.removeEventListener("dxw-selection", this.selListener); this.selListener = null; }
     this.teardownEditor();
     try { this.handle?._stopVirtualizer?.(); } catch { /* noop */ }
     if (this.container && this.container.parentNode) this.container.parentNode.removeChild(this.container);

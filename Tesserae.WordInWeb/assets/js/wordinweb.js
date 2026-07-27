@@ -34467,6 +34467,7 @@
       __publicField(this, "editable");
       __publicField(this, "onChange", null);
       __publicField(this, "onStateChange", null);
+      __publicField(this, "selListener", null);
       this.host = host;
       this.opts = options || {};
       this.zoom = this.opts.zoom ?? 1;
@@ -34477,6 +34478,8 @@
       this.container.className = "wiw-surface";
       this.container.style.cssText = "width:100%;height:100%;overflow:auto;background:#f3f3f3;";
       this.host.appendChild(this.container);
+      this.selListener = () => this.onStateChange?.();
+      document.addEventListener("dxw-selection", this.selListener);
     }
     /** Re-layout + re-paint after a model change; returns the page count. */
     rerender(dirtyBlock, _scope, dirtySource) {
@@ -34547,6 +34550,22 @@
       return Promise.resolve(new Blob([bytes], {
         type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
       }));
+    }
+    /** Current selection's run format (bold/italic/underline/…), or null. */
+    getSelectionFormat() {
+      if (!this.editor) return null;
+      const segs = this.editor.getSelectionSegments?.() ?? [];
+      if (segs.length === 0) return null;
+      return summarizeSelection(segs);
+    }
+    isBold() {
+      return this.getSelectionFormat()?.bold === true;
+    }
+    isItalic() {
+      return this.getSelectionFormat()?.italic === true;
+    }
+    isUnderline() {
+      return this.getSelectionFormat()?.underline === true;
     }
     getPageCount() {
       return this.layout ? this.layout.pages.length : 0;
@@ -34622,6 +34641,10 @@
       this.editor = null;
     }
     destroy() {
+      if (this.selListener) {
+        document.removeEventListener("dxw-selection", this.selListener);
+        this.selListener = null;
+      }
       this.teardownEditor();
       try {
         this.handle?._stopVirtualizer?.();

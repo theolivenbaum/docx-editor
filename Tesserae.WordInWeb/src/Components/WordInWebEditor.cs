@@ -36,6 +36,7 @@ namespace Tesserae.WordInWeb
         private Action _onReady;
 
         private TextBlock _status;
+        private HTMLElement _btnBold, _btnItalic, _btnUnderline;
         private HTMLElement _rendered;
 
         /// <summary>Gets the underlying <c>WordInWebController</c> JS instance (or <c>null</c> before mount).</summary>
@@ -199,11 +200,16 @@ namespace Tesserae.WordInWeb
 
             _status = TextBlock("0 words · 0 pages").Secondary();
 
+            var bold = Button("B").SetTitle("Bold (Ctrl+B)").OnClick(() => ToggleBold());
+            var italic = Button("I").SetTitle("Italic (Ctrl+I)").OnClick(() => ToggleItalic());
+            var underline = Button("U").SetTitle("Underline (Ctrl+U)").OnClick(() => ToggleUnderline());
+            _btnBold = bold.Render();
+            _btnItalic = italic.Render();
+            _btnUnderline = underline.Render();
+
             return VStack().WS().Children(
                 HStack().AlignItems(ItemAlign.Center).WS().Wrap().Children(
-                    Button("B").SetTitle("Bold (Ctrl+B)").OnClick(() => ToggleBold()),
-                    Button("I").SetTitle("Italic (Ctrl+I)").OnClick(() => ToggleItalic()),
-                    Button("U").SetTitle("Underline (Ctrl+U)").OnClick(() => ToggleUnderline()),
+                    bold, italic, underline,
                     Divider(),
                     Button("Left").OnClick(() => SetAlignment("left")),
                     Button("Center").OnClick(() => SetAlignment("center")),
@@ -231,10 +237,23 @@ namespace Tesserae.WordInWeb
 
         private void RefreshStatus()
         {
-            if (_ctrl == null || _status == null) return;
-            var words = Script.Write<int>("{0}.getWordCount()", _ctrl);
-            var pages = Script.Write<int>("{0}.getPageCount()", _ctrl);
-            _status.Text = $"{words} words · {pages} pages";
+            if (_ctrl == null) return;
+            SetActive(_btnBold, Script.Write<bool>("{0}.isBold()", _ctrl));
+            SetActive(_btnItalic, Script.Write<bool>("{0}.isItalic()", _ctrl));
+            SetActive(_btnUnderline, Script.Write<bool>("{0}.isUnderline()", _ctrl));
+            if (_status != null)
+            {
+                var words = Script.Write<int>("{0}.getWordCount()", _ctrl);
+                var pages = Script.Write<int>("{0}.getPageCount()", _ctrl);
+                _status.Text = $"{words} words · {pages} pages";
+            }
+        }
+
+        private static void SetActive(HTMLElement el, bool active)
+        {
+            if (el == null) return;
+            if (active) el.classList.add("tss-tb-on");
+            else el.classList.remove("tss-tb-on");
         }
 
         /// <summary>Renders the component's root element.</summary>
