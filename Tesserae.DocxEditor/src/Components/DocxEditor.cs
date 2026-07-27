@@ -1,28 +1,29 @@
 using System;
 using System.Collections.Generic;
-using H5;
+using Transpose;
 using Tesserae;
-using static H5.Core.dom;
+using static Transpose.Core.dom;
 using static Tesserae.UI;
 
 namespace Tesserae.DocxEditor
 {
     /// <summary>
-    /// A Tesserae component that embeds a live, editable WYSIWYG DOCX editor built on the
-    /// framework-agnostic core of the
-    /// <see href="https://github.com/eigenpal/docx-editor">docx-editor</see> library — with
-    /// <b>no JavaScript UI framework</b> (no React/Vue). The editor engine (ProseMirror) and the
-    /// DOCX parser/serializer are bundled with this package as a browser-global script
-    /// (<c>window.docxeditor</c>) and embedded via <c>h5.json</c>, so there is no preload step.
+    /// A Tesserae component that embeds a high-fidelity, page-exact WYSIWYG DOCX viewer/editor
+    /// built on the framework-agnostic core of
+    /// <see href="https://github.com/theRealestAEP/wordinweb">WordInWeb</see> — with
+    /// <b>no JavaScript UI framework</b> (no React/Vue). WordInWeb parses OOXML into a typed model,
+    /// runs a layout engine that paginates like Microsoft Word, and paints each page as
+    /// absolutely-positioned DOM. The engine + a vanilla controller are bundled with this package
+    /// as ONE self-contained browser-global script (<c>window.docxeditor</c>) and embedded via
+    /// <c>tps.json</c>, so there is no preload step.
     ///
-    /// The toolbar is composed entirely from Tesserae components; toolbar buttons drive the
-    /// underlying editor through the bundled controller. The editor instance is created lazily
+    /// The toolbar is composed entirely from Tesserae components. The controller is created lazily
     /// once the component is mounted into the DOM.
     /// </summary>
-    [H5.Name("docx.DocxEditor")]
+    [Transpose.Name("docx.DocxEditor")]
     public class DocxEditor : IComponent
     {
-        // Host element the ProseMirror EditorView mounts into.
+        // Host element the page surface mounts into.
         private readonly HTMLElement _host;
 
         // The live `DocxEditorController` JS instance (null until mounted).
@@ -31,38 +32,35 @@ namespace Tesserae.DocxEditor
         // Configuration captured before the controller exists.
         private bool _showToolbar = true;
         private bool _readOnly = false;
-        private string _initialText; // seed an empty doc with a line of text
+        private string _initialText;   // seed an empty doc with a line of text
         private object _initialBuffer; // ArrayBuffer to load on mount
 
         private Action _onChange;
         private Action _onReady;
 
-        // Toolbar element refs for active-state reflection.
-        private HTMLElement _btnBold, _btnItalic, _btnUnderline, _btnStrike;
-        private HTMLElement _btnLeft, _btnCenter, _btnRight, _btnJustify;
         private TextBlock _status;
-
+        private HTMLElement _btnBold, _btnItalic, _btnUnderline;
         private HTMLElement _rendered;
 
         /// <summary>Gets the underlying <c>DocxEditorController</c> JS instance (or <c>null</c> before mount).</summary>
         public object Controller => _ctrl;
 
-        /// <summary>Initializes a new, empty editor that fills its parent.</summary>
+        /// <summary>Initializes a new, empty viewer/editor that fills its parent.</summary>
         public DocxEditor()
         {
-            _host = Div(_("tss-docx-editor-host"));
+            _host = Div(Att("tss-docx-editor-host"));
             _host.style.flexGrow = "1";
             _host.style.minHeight = "0";
             _host.style.width = "100%";
             DomObserver.WhenMounted(_host, OnMounted);
         }
 
-        // ── Configuration (call before the editor is mounted) ──────────────────────
+        // ── Configuration (call before mount) ───────────────────────────────────────
 
         /// <summary>Hides the built-in Tesserae toolbar (on by default).</summary>
         public DocxEditor NoToolbar() { _showToolbar = false; return this; }
 
-        /// <summary>Makes the editor read-only.</summary>
+        /// <summary>Makes the component read-only (a pure viewer).</summary>
         public DocxEditor ReadOnly(bool readOnly = true)
         {
             _readOnly = readOnly;
@@ -81,10 +79,10 @@ namespace Tesserae.DocxEditor
             return this;
         }
 
-        /// <summary>Registers a callback invoked whenever the document content changes.</summary>
+        /// <summary>Registers a callback invoked whenever the rendered document changes.</summary>
         public DocxEditor OnChange(Action handler) { _onChange = handler; return this; }
 
-        /// <summary>Registers a callback invoked once the editor has mounted and is ready.</summary>
+        /// <summary>Registers a callback invoked once the component has mounted and is ready.</summary>
         public DocxEditor OnReady(Action handler)
         {
             _onReady = handler;
@@ -92,9 +90,9 @@ namespace Tesserae.DocxEditor
             return this;
         }
 
-        // ── Document I/O ───────────────────────────────────────────────────────────
+        // ── Document I/O ─────────────────────────────────────────────────────────────
 
-        /// <summary>Loads a DOCX file (an <c>ArrayBuffer</c>) into the editor.</summary>
+        /// <summary>Loads a DOCX file (an <c>ArrayBuffer</c>) into the component.</summary>
         public DocxEditor Load(object arrayBuffer, Action onLoaded = null)
         {
             if (_ctrl == null) { _initialBuffer = arrayBuffer; return this; }
@@ -105,7 +103,7 @@ namespace Tesserae.DocxEditor
             return this;
         }
 
-        /// <summary>Starts a fresh, empty document (optionally seeded with a line of text).</summary>
+        /// <summary>Starts a fresh document (optionally seeded with a line of text).</summary>
         public DocxEditor NewDocument(string text = null)
         {
             if (_ctrl == null) { _initialText = text; _initialBuffer = null; return this; }
@@ -114,13 +112,12 @@ namespace Tesserae.DocxEditor
             return this;
         }
 
-        /// <summary>Serializes the current document to DOCX bytes and hands the <c>ArrayBuffer</c> to <paramref name="onSaved"/>.</summary>
+        /// <summary>Serializes the current document to DOCX bytes (an <c>ArrayBuffer</c>) via <paramref name="onSaved"/>.</summary>
         public DocxEditor Save(Action<object> onSaved)
         {
             if (_ctrl == null) return this;
             Action<object> cb = buf => onSaved?.Invoke(buf);
-            Script.Write(
-                "{0}.save().then(function(buf){ {1}(buf); }).catch(function(e){ console.error('docx save failed', e); })",
+            Script.Write("{0}.saveBlob().then(function(b){ b.arrayBuffer().then(function(buf){ {1}(buf); }); }).catch(function(e){ console.error('docx save failed', e); })",
                 _ctrl, cb);
             return this;
         }
@@ -145,44 +142,27 @@ namespace Tesserae.DocxEditor
         /// <summary>Returns the document word count (0 before mount).</summary>
         public int GetWordCount() => _ctrl == null ? 0 : Script.Write<int>("{0}.getWordCount()", _ctrl);
 
-        // ── Formatting commands ────────────────────────────────────────────────────
+        /// <summary>Returns the number of laid-out pages (0 before mount).</summary>
+        public int GetPageCount() => _ctrl == null ? 0 : Script.Write<int>("{0}.getPageCount()", _ctrl);
 
-        public DocxEditor ToggleBold() { Run("toggleBold"); return this; }
-        public DocxEditor ToggleItalic() { Run("toggleItalic"); return this; }
-        public DocxEditor ToggleUnderline() { Run("toggleUnderline"); return this; }
-        public DocxEditor ToggleStrikethrough() { Run("toggleStrike"); return this; }
-        public DocxEditor ToggleBulletList() { Run("toggleBulletList"); return this; }
-        public DocxEditor ToggleNumberedList() { Run("toggleNumberedList"); return this; }
-        public DocxEditor IncreaseIndent() { Run("increaseIndent"); return this; }
-        public DocxEditor DecreaseIndent() { Run("decreaseIndent"); return this; }
-        public DocxEditor InsertPageBreak() { Run("insertPageBreak"); return this; }
-        public DocxEditor Undo() { Run("undo"); return this; }
-        public DocxEditor Redo() { Run("redo"); return this; }
+        // ── Formatting commands ───────────────────────────────────────────────────────
+
+        public DocxEditor ToggleBold() { if (_ctrl != null) Script.Write("{0}.applyMark('bold')", _ctrl); return this; }
+        public DocxEditor ToggleItalic() { if (_ctrl != null) Script.Write("{0}.applyMark('italic')", _ctrl); return this; }
+        public DocxEditor ToggleUnderline() { if (_ctrl != null) Script.Write("{0}.applyMark('underline')", _ctrl); return this; }
+        public DocxEditor Undo() { if (_ctrl != null) Script.Write("{0}.undo()", _ctrl); return this; }
+        public DocxEditor Redo() { if (_ctrl != null) Script.Write("{0}.redo()", _ctrl); return this; }
 
         /// <summary>Sets paragraph alignment: <c>"left"</c>, <c>"center"</c>, <c>"right"</c>, or <c>"justify"</c>.</summary>
         public DocxEditor SetAlignment(string alignment) { if (_ctrl != null) Script.Write("{0}.setAlignment({1})", _ctrl, alignment); return this; }
+
         /// <summary>Applies a paragraph style by id (e.g. <c>"Heading1"</c>, <c>"Title"</c>, <c>"Normal"</c>).</summary>
         public DocxEditor ApplyStyle(string styleId) { if (_ctrl != null) Script.Write("{0}.applyStyle({1})", _ctrl, styleId); return this; }
-        /// <summary>Sets the font size in points.</summary>
-        public DocxEditor SetFontSize(double points) { if (_ctrl != null) Script.Write("{0}.setFontSize({1})", _ctrl, points); return this; }
-        /// <summary>Sets the font family.</summary>
-        public DocxEditor SetFontFamily(string name) { if (_ctrl != null) Script.Write("{0}.setFontFamily({1})", _ctrl, name); return this; }
-        /// <summary>Sets the text color (RGB hex without the leading '#', e.g. <c>"FF0000"</c>).</summary>
-        public DocxEditor SetTextColor(string rgbHex) { if (_ctrl != null) Script.Write("{0}.setTextColor({1})", _ctrl, rgbHex); return this; }
-        /// <summary>Highlights the selection with a color name (e.g. <c>"yellow"</c>).</summary>
-        public DocxEditor SetHighlight(string color) { if (_ctrl != null) Script.Write("{0}.setHighlight({1})", _ctrl, color); return this; }
-        /// <summary>Inserts a table with the given dimensions at the cursor.</summary>
-        public DocxEditor InsertTable(int rows, int cols) { if (_ctrl != null) Script.Write("{0}.insertTable({1}, {2})", _ctrl, rows, cols); return this; }
 
-        /// <summary>Focuses the editor.</summary>
-        public DocxEditor Focus() { if (_ctrl != null) Script.Write("{0}.focus()", _ctrl); return this; }
+        /// <summary>Sets the zoom factor (1.0 = 100%).</summary>
+        public DocxEditor SetZoom(double zoom) { if (_ctrl != null) Script.Write("{0}.setZoom({1})", _ctrl, zoom); return this; }
 
-        private void Run(string method)
-        {
-            if (_ctrl != null) Script.Write("{0}[{1}]()", _ctrl, method);
-        }
-
-        // ── Mount / internals ──────────────────────────────────────────────────────
+        // ── Mount / internals ──────────────────────────────────────────────────────────
 
         private void OnMounted()
         {
@@ -191,7 +171,7 @@ namespace Tesserae.DocxEditor
                 var opts = Script.Write<object>("{}");
                 if (_readOnly) Script.Write("{0}.readOnly = true", opts);
 
-                Action onState = RefreshToolbar;
+                Action onState = RefreshStatus;
                 Action onChange = () => { _onChange?.Invoke(); };
                 Script.Write("{0}.onStateChange = function(){ {1}(); }", opts, onState);
                 Script.Write("{0}.onChange = function(){ {1}(); }", opts, onChange);
@@ -199,9 +179,9 @@ namespace Tesserae.DocxEditor
                 _ctrl = Script.Write<object>("new globalThis.docxeditor.DocxEditorController({0}, {1})", _host, opts);
 
                 if (_initialBuffer != null) Load(_initialBuffer);
-                else if (!string.IsNullOrEmpty(_initialText)) NewDocument(_initialText);
+                else NewDocument(_initialText);
 
-                RefreshToolbar();
+                RefreshStatus();
                 _onReady?.Invoke();
 
                 DomObserver.WhenRemoved(_host, () =>
@@ -211,31 +191,12 @@ namespace Tesserae.DocxEditor
             }
             catch (Exception ex)
             {
-                console.error("Tesserae.DocxEditor: failed to initialize editor", ex);
+                console.error("Tesserae.DocxEditor: failed to initialize component", ex);
             }
         }
 
         private IComponent BuildToolbar()
         {
-            var bold = Button("B").SetTitle("Bold (Ctrl+B)").OnClick(() => ToggleBold());
-            var italic = Button("I").SetTitle("Italic (Ctrl+I)").OnClick(() => ToggleItalic());
-            var underline = Button("U").SetTitle("Underline (Ctrl+U)").OnClick(() => ToggleUnderline());
-            var strike = Button("S").SetTitle("Strikethrough").OnClick(() => ToggleStrikethrough());
-
-            var left = Button("Left").SetTitle("Align left").OnClick(() => SetAlignment("left"));
-            var center = Button("Center").SetTitle("Align center").OnClick(() => SetAlignment("center"));
-            var right = Button("Right").SetTitle("Align right").OnClick(() => SetAlignment("right"));
-            var justify = Button("Justify").SetTitle("Justify").OnClick(() => SetAlignment("justify"));
-
-            _btnBold = bold.Render();
-            _btnItalic = italic.Render();
-            _btnUnderline = underline.Render();
-            _btnStrike = strike.Render();
-            _btnLeft = left.Render();
-            _btnCenter = center.Render();
-            _btnRight = right.Render();
-            _btnJustify = justify.Render();
-
             var style = Dropdown().Width(150.px()).Items(
                 DropdownItem("Normal").Selected().OnSelected(_ => ApplyStyle("Normal")),
                 DropdownItem("Title").OnSelected(_ => ApplyStyle("Title")),
@@ -244,22 +205,25 @@ namespace Tesserae.DocxEditor
                 DropdownItem("Heading 3").OnSelected(_ => ApplyStyle("Heading3"))
             );
 
-            _status = TextBlock("0 words").Secondary();
+            _status = TextBlock("0 words · 0 pages").Secondary();
+
+            var bold = Button("B").SetTitle("Bold (Ctrl+B)").OnClick(() => ToggleBold());
+            var italic = Button("I").SetTitle("Italic (Ctrl+I)").OnClick(() => ToggleItalic());
+            var underline = Button("U").SetTitle("Underline (Ctrl+U)").OnClick(() => ToggleUnderline());
+            _btnBold = bold.Render();
+            _btnItalic = italic.Render();
+            _btnUnderline = underline.Render();
 
             return VStack().WS().Children(
                 HStack().AlignItems(ItemAlign.Center).WS().Wrap().Children(
-                    bold, italic, underline, strike,
+                    bold, italic, underline,
                     Divider(),
-                    left, center, right, justify,
-                    Divider(),
-                    Button("• List").SetTitle("Bullet list").OnClick(() => ToggleBulletList()),
-                    Button("1. List").SetTitle("Numbered list").OnClick(() => ToggleNumberedList()),
-                    Button("Indent +").OnClick(() => IncreaseIndent()),
-                    Button("Indent -").OnClick(() => DecreaseIndent()),
+                    Button("Left").OnClick(() => SetAlignment("left")),
+                    Button("Center").OnClick(() => SetAlignment("center")),
+                    Button("Right").OnClick(() => SetAlignment("right")),
+                    Button("Justify").OnClick(() => SetAlignment("justify")),
                     Divider(),
                     style,
-                    Button("Table").SetTitle("Insert 3x3 table").OnClick(() => InsertTable(3, 3)),
-                    Button("Page break").OnClick(() => InsertPageBreak()),
                     Divider(),
                     Button("Undo").OnClick(() => Undo()),
                     Button("Redo").OnClick(() => Redo()),
@@ -270,7 +234,7 @@ namespace Tesserae.DocxEditor
 
         private static IComponent Divider()
         {
-            var d = Div(_());
+            var d = Div(Att());
             d.style.width = "1px";
             d.style.alignSelf = "stretch";
             d.style.background = "rgba(0,0,0,0.15)";
@@ -278,21 +242,18 @@ namespace Tesserae.DocxEditor
             return Raw(d);
         }
 
-        private void RefreshToolbar()
+        private void RefreshStatus()
         {
             if (_ctrl == null) return;
             SetActive(_btnBold, Script.Write<bool>("{0}.isBold()", _ctrl));
             SetActive(_btnItalic, Script.Write<bool>("{0}.isItalic()", _ctrl));
             SetActive(_btnUnderline, Script.Write<bool>("{0}.isUnderline()", _ctrl));
-            SetActive(_btnStrike, Script.Write<bool>("{0}.isStrike()", _ctrl));
-
-            var align = Script.Write<string>("{0}.getAlignment()", _ctrl);
-            SetActive(_btnLeft, align == "left" || string.IsNullOrEmpty(align));
-            SetActive(_btnCenter, align == "center");
-            SetActive(_btnRight, align == "right");
-            SetActive(_btnJustify, align == "justify" || align == "both");
-
-            if (_status != null) _status.Text = $"{Script.Write<int>("{0}.getWordCount()", _ctrl)} words";
+            if (_status != null)
+            {
+                var words = Script.Write<int>("{0}.getWordCount()", _ctrl);
+                var pages = Script.Write<int>("{0}.getPageCount()", _ctrl);
+                _status.Text = $"{words} words · {pages} pages";
+            }
         }
 
         private static void SetActive(HTMLElement el, bool active)

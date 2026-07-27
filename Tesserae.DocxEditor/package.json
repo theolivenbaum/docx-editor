@@ -1,9 +1,9 @@
 {
   "name": "docx-editor-ui-bundle",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
-  "description": "Build tooling that bundles @eigenpal/docx-editor-core into a browser-global JS file embedded by the Tesserae.DocxEditor wrapper.",
+  "description": "Build tooling that bundles the WordInWeb core + vanilla controller into a self-contained browser-global JS file embedded by the Tesserae.DocxEditor wrapper.",
   "scripts": {
     "bundle": "node build/bundle.mjs"
   },

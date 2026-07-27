@@ -1,47 +1,48 @@
 # Tesserae.DocxEditor
 
-A [Tesserae](https://github.com/curiosity-ai/tesserae) (H5 C#-to-JavaScript) library for editing `.docx` documents from C# — a WYSIWYG editor component and a headless document API, with no JS UI framework. It wraps the framework-agnostic core of [docx-editor](https://github.com/theolivenbaum/docx-editor) (Apache-2.0), bundled into a browser-global script and embedded via `h5.json`.
+A [Tesserae](https://github.com/curiosity-ai/tesserae) ([Transpose](https://github.com/curiosity-ai/transpose) C#-to-JavaScript) library for viewing and editing `.docx` documents from C# — a page-exact WYSIWYG editor component and a headless document API, with no JS UI framework. It wraps the framework-agnostic core of [WordInWeb](https://github.com/theRealestAEP/wordinweb) (MIT), bundled into ONE self-contained browser-global script and embedded via `tps.json`.
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `Tesserae.DocxEditor/` | The C# wrapper (NuGet package). `src/Components/` — `DocxEditor` (visual `IComponent`) + `DocxDocument` (headless). `src/DOCX.cs` — the static factory. `src/js/index.ts` — the JS bundle entry (`window.docxeditor`). |
+| `Tesserae.DocxEditor/` | The C# wrapper (NuGet package). `src/Components/` — `DocxEditor` (visual `IComponent`) + `DocxDocument` (headless). `src/DOCX.cs` — the static factory. `src/js/index.ts` — the JS bundle entry (`window.docxeditor`). `src/js/headless.ts` — the no-DOM document API. |
 | `Tesserae.DocxEditor.Sample/` | Runnable Tesserae demo of both faces. |
-| `packages/core/` | Vendored docx-editor core (OOXML parser/serializer, ProseMirror schema, commands). Bundled into the wrapper's JS — **not** consumed as a NuGet/npm dependency. |
+| `packages/wordinweb-core/` | Vendored WordInWeb core (OOXML parser, Word-parity layout/pagination engine, render + edit model). Bundled into the wrapper's JS — **not** consumed as a NuGet/npm dependency. |
 
 ## The JS bundle
 
-`Tesserae.DocxEditor/src/js/index.ts` imports from `packages/core/src/...` and is bundled by `Tesserae.DocxEditor/build/bundle.mjs` (esbuild) into two browser-global IIFEs under `Tesserae.DocxEditor/assets/js/`:
+`Tesserae.DocxEditor/src/js/index.ts` imports from `packages/wordinweb-core/src/...` and is bundled by `Tesserae.DocxEditor/build/bundle.mjs` (esbuild) into ONE browser-global IIFE under `Tesserae.DocxEditor/assets/js/`:
 
-- `docx-editor-deps.js` → `window.docxeditordeps` — vendor libs (jszip, pizzip, xml-js, docxtemplater). Loads first.
-- `docx-editor.js` → `window.docxeditor` — ProseMirror engine + core + the `DocxEditorController`. Reads the deps from the global.
+- `docx-editor.js` / `docx-editor.min.js` → `window.docxeditor` — the WordInWeb engine + `DocxEditorController` + `DocxHeadless`.
 
-`dompurify` is not bundled — Tesserae provides `window.DOMPurify`. No React/Vue is bundled.
+The bundle is **self-contained**: everything is inlined (fflate/cfb/wmf/emf-converter are pure JS), no external imports, no runtime network/CDN, no WASM, no React/Vue. WordInWeb's font metrics are embedded in the core, so pagination matches Word without loading font files.
 
-The committed `assets/js/*.js` (and `.min.js`) are what `h5.json` embeds, so **the dotnet build works from the committed bundles even without node/npm**. The csproj's `BundleDocxEditorJs` target regenerates them when node/npm are available (no-op-safe otherwise).
+The committed `assets/js/*.js` (and `.min.js`) are what `tps.json` embeds, so **the dotnet build works from the committed bundles even without node/npm**. The csproj's `BundleDocxEditorJs` target regenerates them when node/npm are available (no-op-safe otherwise).
 
 ## Build
 
 ```bash
 # Regenerate the JS bundle (needs node/npm + core deps):
-bun install                                  # populates packages/core/node_modules
-cd Tesserae.DocxEditor && npm install && npm run bundle
+cd packages/wordinweb-core && npm install    # fflate, cfb, wmf, emf-converter
+cd ../../Tesserae.DocxEditor && npm install && npm run bundle
 
 # Build the NuGet package:
 dotnet build Tesserae.DocxEditor             # also re-runs the bundle step
 ```
 
-`bundle.mjs` resolves prosemirror + the doc libs from `packages/core/node_modules`; the root workspace install (with the prosemirror version pins in the root `package.json` `overrides`/`resolutions`) must populate it. A single ProseMirror instance is required — the schema built by core must match the `EditorState` the controller creates.
+The Transpose compiler is a global dotnet tool: `dotnet tool install --global Transpose.Compiler` (provides `tps`). `bundle.mjs` resolves the core's runtime deps from `packages/wordinweb-core/node_modules`, and rewrites the core's NodeNext `.js` import specifiers to their `.ts` sources via a resolve plugin.
 
 ## C# ↔ JS bridge
 
-The C# components drive the bundled JS through H5 `Script.Write(...)`. `DocxEditor` lazily constructs `new globalThis.docxeditor.DocxEditorController(host, opts)` on mount (`DomObserver.WhenMounted`) and forwards toolbar/formatting calls to it; `DocxDocument` wraps the headless `DocumentAgent`. Keep the C# method surface in sync with the controller/agent methods in `src/js/index.ts` and `packages/core/src/agent/`.
+The C# components drive the bundled JS through Transpose `Script.Write(...)`. `DocxEditor` lazily constructs `new globalThis.docxeditor.DocxEditorController(host, opts)` on mount (`DomObserver.WhenMounted`) and forwards toolbar/formatting calls to it; `DocxDocument` wraps the headless `DocxHeadless`. Keep the C# method surface in sync with the controller/headless methods in `src/js/index.ts` and `src/js/headless.ts`.
+
+Tesserae API note: the attributes helper is `Att(...)` (`Div(Att("my-class"))`) — the old `_(...)` spelling was removed in Tesserae 2026.7.
 
 ## Security — untrusted DOCX input
 
-A `.docx` is attacker-controlled zip+XML. The core sanitizes at the parse/trust boundary (see `packages/core/src/docx/*Parser.ts`, `utils/sanitizeHref.ts`). When touching parsing/rendering, preserve: no HTML-from-strings, hrefs through `sanitizeHref`, escaped CSS/XML, no DTD/external-entity resolution (XXE), zip-bomb/size caps, no zero-click external fetch (`TargetMode="External"`), recursion/element-count limits, and inert field codes / OLE.
+A `.docx` is attacker-controlled zip+XML. The core sanitizes at the parse/trust boundary (see `packages/wordinweb-core/src/parse/`, `zip.ts`, `xml.ts`). When touching parsing/rendering, preserve: no HTML-from-strings, sanitized hrefs, escaped CSS/XML, no DTD/external-entity resolution (XXE), zip-bomb/size caps, no zero-click external fetch (`TargetMode="External"`), recursion/element-count limits, and inert field codes / OLE.
 
 ## License
 
-Wrapper: MIT © Curiosity GmbH. Bundled core: Apache-2.0. See `LICENSE`.
+Wrapper: MIT © Curiosity GmbH. Bundled WordInWeb core: MIT. See `LICENSE`.

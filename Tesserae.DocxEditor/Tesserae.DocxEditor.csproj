@@ -1,7 +1,7 @@
-<Project Sdk="h5.target/26.3.64912">
+<Project Sdk="Transpose.Build.Target/26.7.3049">
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
-    <DefineConstants>H5</DefineConstants>
+    <DefineConstants>TRANSPOSE</DefineConstants>
     <AssemblyName>Tesserae.DocxEditor</AssemblyName>
     <RootNamespace>Tesserae.DocxEditor</RootNamespace>
     <LangVersion>7.2</LangVersion>
@@ -13,9 +13,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="h5" Version="26.2.64514" />
-    <PackageReference Include="h5.core" Version="26.4.580" />
-    <PackageReference Include="Tesserae" Version="2026.6.67480" />
+    <PackageReference Include="Transpose.BCL" Version="26.7.3064" />
+    <PackageReference Include="Transpose.Core" Version="26.7.3065" />
+    <PackageReference Include="Tesserae" Version="2026.7.68607" />
   </ItemGroup>
 
   <PropertyGroup>
@@ -23,10 +23,10 @@
     <Copyright>(c) Copyright 2026 Curiosity GmbH - all right reserved</Copyright>
     <Company>Curiosity GmbH</Company>
     <Authors>Curiosity GmbH</Authors>
-    <PackageProjectUrl>https://github.com/theolivenbaum/docx-editor</PackageProjectUrl>
+    <PackageProjectUrl>https://github.com/curiosity-ai/tesserae-docx</PackageProjectUrl>
     <PackageId>Tesserae.DocxEditor</PackageId>
-    <Description>Tesserae.DocxEditor is a Tesserae (H5 C# to JavaScript) wrapper around the docx-editor library — a pure-JavaScript (no React/Vue) WYSIWYG DOCX editor plus a headless document-manipulation API.</Description>
-    <PackageTags>h5, HTML, UI, components, docx, word, editor, wysiwyg, document, tesserae</PackageTags>
+    <Description>Tesserae.DocxEditor is a Tesserae (Transpose C# to JavaScript) wrapper around the WordInWeb engine — a pure-JavaScript (no React/Vue) high-fidelity, page-exact DOCX viewer/editor with Word-parity layout and pagination, plus a headless document-manipulation API. The engine is bundled as one self-contained browser-global script and embedded via tps.json.</Description>
+    <PackageTags>transpose, HTML, UI, components, docx, word, editor, viewer, pagination, wysiwyg, document, tesserae, wordinweb</PackageTags>
     <NoWarn>1701;1702;1591</NoWarn>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -37,12 +37,13 @@
   </ItemGroup>
 
   <!--
-    Bundle the docx-editor core (framework-agnostic) into the browser-global JS files that
-    h5.json embeds as resources. This runs before the H5 build so the embedded JS always matches
-    the current core sources. It is no-op-safe: if node/npm are unavailable the previously
-    generated (and committed) bundle under assets/js/ is used instead.
+    Bundle the WordInWeb core (framework-agnostic) + the vanilla controller into ONE
+    self-contained browser-global JS file that tps.json embeds. Runs before the Transpose
+    build so the embedded JS matches the current core sources. No-op-safe: if node/npm are
+    unavailable the previously generated (and committed) assets/js/docx-editor*.js are used.
   -->
   <Target Name="BundleDocxEditorJs" BeforeTargets="BeforeBuild">
+    <Exec Command="npm install --no-audit --no-fund" WorkingDirectory="$(MSBuildProjectDirectory)/../packages/wordinweb-core" ContinueOnError="true" />
     <Exec Command="npm install --no-audit --no-fund" WorkingDirectory="$(MSBuildProjectDirectory)" ContinueOnError="true" />
     <Exec Command="npm run bundle" WorkingDirectory="$(MSBuildProjectDirectory)" ContinueOnError="true" />
   </Target>
